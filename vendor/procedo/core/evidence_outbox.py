@@ -65,7 +65,7 @@ from . import (
 from .annotation_entries import legacy_entries
 from .evidence_board import key_of_path
 from .evidence_local_staging import OWNER, destination, queued_from
-from .evidence_owner import FOREIGN, check_owner, mkdir_owned
+from .evidence_owner import FOREIGN, check_owner, contact_lost, mkdir_owned
 from .evidence_shared_layout import board_folder_to_write, check_new_key
 from .evidence_shared_manifest import (
     BOARD_ENTRIES,
@@ -86,7 +86,7 @@ from .evidence_store import (
     is_safe_component,
     safe_component,
 )
-from .evidence_store_fs import _read_json, _sidecars, default_sidecar, os_error
+from .evidence_store_fs import _sidecars, default_sidecar, os_error, read_json_file
 from .evidence_store_fs_shared import _staged_manifest, _write_file, _write_json_atomic
 from .evidence_tree import TreeIO, safe_relative
 from .paths import rmtree
@@ -120,6 +120,7 @@ class OutboxStore(Protocol):
     def _mkdir_safe(self, target: PurePath) -> None: ...
 
     def check_binding(self) -> None: ...
+    def prove_again(self) -> None: ...
 
 
 QUARANTINE = "quarantine"
@@ -345,7 +346,7 @@ def _manifest_parts(io: TreeIO, m: dict) -> list[tuple[dict, tuple[str, ...]]]:
 
 def publish(store: OutboxStore, run_dir: Path, *, notify: bool = True) -> None:
     """Write the entry for a staged run dir from its ``.owner`` routing and manifest."""
-    owner = _read_json(run_dir / OWNER)
+    owner = read_json_file(run_dir / OWNER)
     m = _staged_manifest(run_dir)
     if not m or not owner:
         raise EvidenceError("corrupt", f"{run_dir.name}: no manifest/owner to publish from")
@@ -510,7 +511,7 @@ def _records_in(folder: Path) -> list[tuple[Path, dict]]:
     destination, in push order."""
     if not folder.is_dir():
         return []
-    found = [(p, _read_json(p)) for p in sorted(folder.glob("*.json"))]
+    found = [(p, read_json_file(p)) for p in sorted(folder.glob("*.json"))]
     return sorted(((p, e) for p, e in found if _is_record(e)), key=lambda pe: _order(pe[1]))
 
 
@@ -606,7 +607,7 @@ def scan_orphans(store: OutboxStore) -> list[str]:
             or d.name in store._staging
             or entry_path(store, d.name).exists()
             or _staged_manifest(d) is None
-            or not evidence_outbox_route.carried_by(_read_json(d / OWNER), store)
+            or not evidence_outbox_route.carried_by(read_json_file(d / OWNER), store)
         ):
             continue
         try:
@@ -636,7 +637,7 @@ def quarantine_payload(store: OutboxStore, run_dir: Path, reason: str) -> None:
     is the outcome quarantine exists to prevent. The record is rebuilt from the
     payload's ``.owner`` and its manifest, so the parked run still lists with its project and
     test."""
-    owner = _read_json(run_dir / OWNER)
+    owner = read_json_file(run_dir / OWNER)
     staged = _staged_manifest(run_dir)
     record = {
         "schema_version": 1,
@@ -695,7 +696,7 @@ def _park_under_turn(store: OutboxStore, entry: Path, e: dict, reason: str) -> N
     if turn is None:
         return
     try:
-        now = _read_json(entry)
+        now = read_json_file(entry)
         if now and not _is_entry(now):
             _park(store, entry.stem, {**now, "root": e["root"]}, reason, entry)
     finally:
@@ -753,7 +754,7 @@ def _unroutable(store: OutboxStore) -> list[tuple[Path, dict]]:
         return []
     found = []
     for p in sorted(store.outbox.glob("*.json")):
-        e = _read_json(p)
+        e = read_json_file(p)
         if _is_entry(e) and not isinstance(e.get("project_id"), str):
             found.append((p, e))
     return found
@@ -772,7 +773,7 @@ def _flush_once(store: OutboxStore, ctx: OpContext) -> list[str]:
     for entry, e in _unroutable(store):
         # Under the project the PAYLOAD names, so the parked entry still lists with its
         # reason for the project whose run it actually is.
-        owner = _read_json(store.outbox / _entry_id(e) / OWNER)
+        owner = read_json_file(store.outbox / _entry_id(e) / OWNER)
         quarantine(
             store,
             entry,
@@ -806,7 +807,7 @@ def _flush_once(store: OutboxStore, ctx: OpContext) -> list[str]:
         try:
             # Under the turn, as it is now: pushed by another window since the listing,
             # or re-addressed.
-            e = _read_json(entry)
+            e = read_json_file(entry)
             if not _is_entry(e):
                 continue
             e = _routed_here(store, entry, e, memo, marked)
@@ -849,7 +850,7 @@ def _routed_here(store: OutboxStore, entry: Path, e: dict, memo: dict, marked: d
     configuration names, which the push's binding proves (``check_binding``)."""
     route = evidence_outbox_route
     own_folder = paths.same_place(_text(e, "project_folder"), queued_from(store))
-    if own_folder and paths.same_place(e["root"], store.io.identity):
+    if own_folder and route.arrived(e, route.route_to(store)):
         return route.waiting_for(
             e, e if route.may_push(e, store, marked) else {}, route.MARKER_WAIT
         )
@@ -861,7 +862,7 @@ def _routed_here(store: OutboxStore, entry: Path, e: dict, memo: dict, marked: d
         return route.waiting_for(e, {}, route.ROUTE_WAIT)
     if to is None:
         return route.waiting_for(e, {}, route.ROUTE_WAIT)
-    if not paths.same_place(to.root, e["root"]):
+    if not route.arrived(e, to):
         e = route.readdress(entry, e, to, store.tag)
     if not e or not paths.same_place(to.root, store.io.identity):
         evidence_backoff.BACKOFF.release(entry.stem)  # it is another store's now
@@ -879,18 +880,15 @@ def push(store: OutboxStore, entry: Path, e: dict, ctx: OpContext | None = None)
     runs, so it is asked again for every entry, not only when the flush starts.
 
     A folder another project's marker owns will never accept this entry, whatever the
-    network does, so ``foreign`` — and only ``foreign``, never a plain ``denied`` ACL
-    that may well clear — is reported as ``invalid``: the entry is quarantined with the
-    reason, where the status line counts it and the test's badge says "upload failed",
-    instead of stopping the whole queue behind a refusal nothing ever showed the user
-    (a background flush has no channel to fail on). The whole push is inside it, not
-    just the proof: the marker can be claimed between the two, and ``mark_owner``'s own
-    re-read is where that is found out — before any payload byte is sent.
+    network does, so ``foreign`` — never a plain ``denied`` ACL that may well clear — is
+    reported as ``invalid``: the entry is quarantined with the reason, instead of stopping the
+    whole queue. The whole push is inside it, not just the proof: the marker can be claimed
+    between the two, where ``mark_owner``'s re-read finds it, before any payload byte is sent.
 
     A store with no tree (``send_entry``: the JSON API's) has no folder and no marker: the
     server files each entry under its project's id, and the store sends it by its call."""
+    store.check_binding()
     try:
-        store.check_binding()
         send = getattr(store, "send_entry", None)
         if send is not None:  # a store with no tree: the entry goes by its own call
             payload = located(store.outbox, _entry_id(e))[1]
@@ -906,9 +904,9 @@ def push(store: OutboxStore, entry: Path, e: dict, ctx: OpContext | None = None)
             _push_board(store, entry, e)
         else:
             _push_run(store, entry, e, ctx)
-    except EvidenceError as exc:
-        if exc.kind != FOREIGN:
-            raise  # unreachable, denied, corrupt…: the existing rules decide
+    except (EvidenceError, OSError) as exc:
+        if contact_lost(store, exc) or getattr(exc, "kind", "") != FOREIGN or store.to_prove:
+            raise  # the existing rules decide; the folder lost, now another's: the entry waits
         raise EvidenceError("invalid", str(exc)) from exc
 
 

@@ -52,8 +52,8 @@ contract fails the repository's tests until a kit case claims it or the gap tabl
 
 | | Rules |
 |---|---|
-| Normative rules | **383** |
-| COVERED | **368** |
+| Normative rules | **384** |
+| COVERED | **369** |
 | GAP | **0** |
 | HAND | **14** |
 | UNTESTABLE | **1** |
@@ -64,11 +64,11 @@ By section (COVERED / all):
 - 2. Conventions: 36/36
 - 3. Address, headers, discovery, authentication, transport: 32/38
 - 4. Errors: 14/19
-- 5. The objects: 80/80
+- 5. The objects: 79/79
 - 6.1–6.2 Rules shared by the calls, and how bytes travel: 28/29
 - 6.3 Projects, tests and releases: 40/40
 - 6.4 Evidence: 84/85
-- 6.5 The library, 6.6 storages and large files: 28/29
+- 6.5 The library, 6.6 storages and large files: 30/31
 - 6.7 The import: 16/16
 - 6.8 The server's users: 5/5
 - 7. Storages the app reaches itself: 4/5
@@ -81,7 +81,7 @@ By section (COVERED / all):
 | Rule id | § | Rule | Status | Kit test(s), or why not |
 |---|---|---|---|---|
 | [`2.1.two-methods`](procedo_server_contract.md#rule-2.1.two-methods) | 2.1, 4.3 | Only GET and POST; another method or an unknown call is `405`/`501 unsupported`, kind `invalid`. | COVERED | `conv::test_a_call_the_server_does_not_take_is_unsupported_never_not_found`, `conv::test_another_method_is_unsupported`, `conv::test_head_is_refused_with_the_servers_signature` |
-| [`2.2.unknown-fields-kept`](procedo_server_contract.md#rule-2.2.unknown-fields-kept) | 2.2 | A field the server does not know is stored and returned unchanged. | COVERED | `conv::test_a_field_the_server_does_not_know_is_kept` |
+| [`2.2.unknown-fields-kept`](procedo_server_contract.md#rule-2.2.unknown-fields-kept) | 2.2 | A field the server does not know is stored and returned unchanged. | COVERED | `conv::test_a_field_the_server_does_not_know_is_kept`, `ev-raw::test_a_runs_unknown_fields_and_its_lot_are_kept_with_the_core_calls_alone` |
 | [`2.2.unknown-null-absent`](procedo_server_contract.md#rule-2.2.unknown-null-absent) | 2.2 | An unknown field sent as `null` is not kept and reads back absent; inside an unknown field's value everything is kept, `null` included. | COVERED | `conv::test_an_unknown_field_sent_null_reads_back_absent` |
 | [`2.2.no-null-in-answers`](procedo_server_contract.md#rule-2.2.no-null-in-answers) | 2.2 | An answer leaves out a field with no value, never `null`, except the listed ones. | COVERED | `conv::test_a_field_with_no_value_is_left_out_not_null` |
 | [`2.2.answer-fields-ignored`](procedo_server_contract.md#rule-2.2.answer-fields-ignored) | 2.2 | *answer* fields a client sends are ignored (outside an import). | COVERED | `conv::test_answer_fields_a_client_sends_are_ignored_and_every_server_time_is_its_clock` |
@@ -210,11 +210,9 @@ By section (COVERED / all):
 | [`5.4.release-fields`](procedo_server_contract.md#rule-5.4.release-fields) | 5.4 | A Release reads back with its fields and documents. | COVERED | `pr-raw::test_a_release_and_its_test_read_back_through_the_core_calls`, `pr:a_release_reads_back_with_its_documents` |
 | [`5.4.numbering-per-id`](procedo_server_contract.md#rule-5.4.numbering-per-id) | 5.4 | Releases are numbered from 1 per test id, by the server. | COVERED | `pr-raw::test_releases_are_numbered_per_id_named_now_and_kept_through_a_rename_or_a_delete`, `pr:a_new_test_with_a_deleted_tests_name_starts_at_v1_and_sees_no_old_release` |
 | [`5.4.document-names`](procedo_server_contract.md#rule-5.4.document-names) | 5.4, P10 | Documents are named without `tests/<test>/`; a `functions/` path whole. | COVERED | `pr-raw::test_a_release_and_its_test_read_back_through_the_core_calls`, `pr:a_release_reads_back_with_its_documents` |
-| [`5.4.numbered-before-releases`](procedo_server_contract.md#rule-5.4.numbered-before-releases) | 5.4 | `numbered_before_releases` is kept. | COVERED | `pr-raw::test_a_number_carried_before_releases_is_kept_and_the_next_release_follows_it` |
 | [`5.4.release-missing`](procedo_server_contract.md#rule-5.4.release-missing) | 5.4 | A Release's `missing`, by document name. | COVERED | `pr-raw::test_a_releases_document_the_server_cannot_give_is_missing_by_its_name` |
 | [`5.5.run-project-id`](procedo_server_contract.md#rule-5.5.run-project-id) | 5.5 | Every Run answer carries `project_id`. | COVERED | `ev-raw::test_a_run_reads_back_every_field_exactly_as_pushed` |
 | [`5.5.run-summary`](procedo_server_contract.md#rule-5.5.run-summary) | 5.5 | A run reads back with `run_id`, `started`, `ended`, `verdict`, `machine_id`, `complete`, `test`, `test_id`. | COVERED | `ev:runs_complete_and_incomplete_read_back_with_their_files` |
-| [`5.5.lot-format-2-400`](procedo_server_contract.md#rule-5.5.lot-format-2-400) | 5.5, E1 | A format-2 run sending `lot`: `400`. | COVERED | `ev-raw::test_a_format_2_run_sending_a_lot_is_refused` |
 | [`5.5.run-full`](procedo_server_contract.md#rule-5.5.run-full) | 5.5–5.7 | E3 gives the Run as pushed: `phases` (ord, name, attempt, outcome, times), `measurements` (values, units, limits, `criterion` as sent), `extra`, `bench_values`, `firmware_version`, `operator`, `station_id`, `test_version`, `draft`, `definition_sha256`, bundle, `app_version`. | COVERED | `ev-raw::test_a_run_reads_back_every_field_exactly_as_pushed` |
 | [`5.5.run-current`](procedo_server_contract.md#rule-5.5.run-current) | 5.5 | A Run's `current` says whether it is its test's current run. | COVERED | `ev-raw::test_a_run_reads_back_every_field_exactly_as_pushed` |
 | [`5.5.run-annotation`](procedo_server_contract.md#rule-5.5.run-annotation) | 5.5 | A Run carries its `annotation`. | COVERED | `ev:annotation_entries_read_back_in_the_order_received` |
@@ -223,7 +221,7 @@ By section (COVERED / all):
 | [`5.5.deleted-fields`](procedo_server_contract.md#rule-5.5.deleted-fields) | 5.5, E11 | `deleted_at`, `deleted_by_name`, `deleted_bench`, `deleted_station`, `deleted_reason`, `deleted_was_current`. | COVERED | `ev:a_deleted_run_is_kept_with_its_reason_until_purged` |
 | [`5.5.deleted-by-login`](procedo_server_contract.md#rule-5.5.deleted-by-login) | 5.5, E11 | `deleted_by` is the login the server authenticated, never a field the client sends. | COVERED | `ev-raw::test_deleted_by_is_the_login_the_server_authenticated` |
 | [`5.5.run-summary-light`](procedo_server_contract.md#rule-5.5.run-summary-light) | 5.5 | RunSummary leaves out `phases`, `files`, `missing`, `bench_values`, `extra`. | COVERED | `ev-raw::test_a_run_reads_back_every_field_exactly_as_pushed`, `ev-raw::test_e2_each_filter_finds_exactly_its_runs_newest_first` |
-| [`5.5.format-1-board`](procedo_server_contract.md#rule-5.5.format-1-board) | 5.5, E1, E2 | A format-1 run belongs to the "no part number" board whatever it recorded; E1 names that board; E2 finds it only with both filters empty. | COVERED | `ev-raw::test_a_format_1_run_belongs_to_the_no_part_number_board` |
+| [`5.7.truth-text`](procedo_server_contract.md#rule-5.7.truth-text) | 5.7, E2 | A truth is `value_text` `TRUE` or `FALSE`, never a number: E2 finds it by its reading's name, never by a bound. | COVERED | `ev:a_truth_is_indexed_as_its_text_and_a_list_or_a_table_nowhere` |
 | [`5.8.runfile-bytes`](procedo_server_contract.md#rule-5.8.runfile-bytes) | 5.8 | Every RunFile reads back by its `/` name with its bytes. | COVERED | `ev:runs_complete_and_incomplete_read_back_with_their_files` |
 | [`5.8.runfile-role-mimetype`](procedo_server_contract.md#rule-5.8.runfile-role-mimetype) | 5.8 | `role`, `mimetype`, a run's files in several storages. | COVERED | `ev-raw::test_a_run_reads_back_every_field_exactly_as_pushed`, `ev-raw::test_e13_counts_what_went_and_lists_the_declared_storages_blobs` |
 | [`5.8.mimetype-absent`](procedo_server_contract.md#rule-5.8.mimetype-absent) | 5.8 | A RunFile sent without `mimetype` reads back without it: no default filled in. | COVERED | `ev-raw::test_a_run_file_sent_without_its_type_reads_back_without_one` |
@@ -263,8 +261,9 @@ By section (COVERED / all):
 | [`5.14.label`](procedo_server_contract.md#rule-5.14.label) | 5.14, E14 | A Bench's `label` is the station name of the latest request naming one (`station_id`, an entry's `bench`); one naming none leaves it; absent until one does. | COVERED | `ev-raw::test_a_benchs_label_is_the_station_the_latest_request_named` |
 | [`5.14.bench`](procedo_server_contract.md#rule-5.14.bench) | 5.14, E14 | A Bench's `machine_id`, `label`, `first_seen`, `last_seen` from the requests that named it. | COVERED | `ev-raw::test_e14_lists_a_bench_by_the_requests_that_named_it` |
 | [`5.15.storage-fields`](procedo_server_contract.md#rule-5.15.storage-fields) | 5.15 | A Storage's fields; one active storage; `params` strings, never a secret. | COVERED | `pr-raw::test_s1_names_this_server_and_its_storages_without_a_secret` |
+| [`5.16.every-kind`](procedo_server_contract.md#rule-5.16.every-kind) | 5.16, L1-L3 | Each kind of 5.16's table is published, listed and read back. | COVERED | `pr-raw::test_every_kind_of_the_library_is_published_listed_and_read` |
 | [`5.16.item-roundtrip`](procedo_server_contract.md#rule-5.16.item-roundtrip) | 5.16 | A LibraryItem reads back with `kind`, `id`, `version`, `content_sha256`, `content_bytes`, `manifest` verbatim, `contains_code`, `published_by`. | COVERED | `pr-raw::test_l1_lists_by_kind_id_and_publication_without_manifests` |
-| [`5.16.contains-code-400`](procedo_server_contract.md#rule-5.16.contains-code-400) | 5.16, L3 | `contains_code: false` for `capability`, `wizard`, `tool`, `package`: `400`. | COVERED | `pr-raw::test_contains_code_false_for_a_kind_that_holds_code_is_400` |
+| [`5.16.contains-code-400`](procedo_server_contract.md#rule-5.16.contains-code-400) | 5.16, L3 | `contains_code: false` for `capability`, `wizard`, `tool`, `package`, `report_tool`: `400`. | COVERED | `pr-raw::test_contains_code_false_for_a_kind_that_holds_code_is_400` |
 | [`5.16.code-needs-publisher`](procedo_server_contract.md#rule-5.16.code-needs-publisher) | 5.16, L3 | Only a `publisher` publishes an item with `contains_code: true`; `bench` publishes one without. | COVERED | `pr-raw::test_only_a_publisher_publishes_an_item_holding_code` |
 | [`5.16.created-once`](procedo_server_contract.md#rule-5.16.created-once) | 5.16, L3 | A version is created once: the same content is `already`, other content `409 version_exists`. | COVERED | `pr-raw::test_a_library_version_is_created_once` |
 | [`5.16.case-twin-409`](procedo_server_contract.md#rule-5.16.case-twin-409) | 5.16, L3 | An `<id>@<version>` differing from a held one only by case: `409 exists`. | COVERED | `pr-raw::test_a_library_version_differing_only_by_case_is_409_exists` |
@@ -364,8 +363,8 @@ By section (COVERED / all):
 | [`E1.run-conflict`](procedo_server_contract.md#rule-E1.run-conflict) | E1 | Other JSON under a held `run_id`: `409 run_conflict`, kind `corrupt`. | COVERED | `ev-raw::test_other_json_under_a_held_run_id_is_a_conflict` |
 | [`E1.purged-409`](procedo_server_contract.md#rule-E1.purged-409) | E1, E13 | A purged `run_id`: `409 deleted`. | COVERED | `ev:a_deleted_run_stays_deleted_and_a_purged_one_never_comes_back` |
 | [`E1.project-id-match`](procedo_server_contract.md#rule-E1.project-id-match) | E1, 5.5 | A body `project_id` must equal the path's. | COVERED | `ev-raw::test_a_run_naming_another_project_is_refused` |
-| [`E1.answer`](procedo_server_contract.md#rule-E1.answer) | E1 | `status`, the board in its stored spelling (none for format 1), `test_id`, `current`, `pushed_at`. | COVERED | `ev-raw::test_a_format_1_run_belongs_to_the_no_part_number_board`, `ev-raw::test_the_push_answer_names_the_board_as_first_stored_and_whether_the_run_is_current` |
-| [`E2.filters`](procedo_server_contract.md#rule-E2.filters) | E2 | `serial`, `operator`, `machine_id`, `firmware_version`, `test_id`, `test`, `part_number`, `board_revision`, `lot`, `field`/`field_value`, `verdict`, `test_version`, `definition_sha256`, `draft`, `from`/`to`, `measurement`/`value_min`/`value_max`, `deleted` include/exclude; each compared as stated. | COVERED | `ev-raw::test_a_format_1_run_belongs_to_the_no_part_number_board`, `ev-raw::test_e2_each_filter_finds_exactly_its_runs_newest_first` |
+| [`E1.answer`](procedo_server_contract.md#rule-E1.answer) | E1 | `status`, the board in its stored spelling, `test_id`, `current`, `pushed_at`. | COVERED | `ev-raw::test_the_push_answer_names_the_board_as_first_stored_and_whether_the_run_is_current` |
+| [`E2.filters`](procedo_server_contract.md#rule-E2.filters) | E2 | `serial`, `operator`, `machine_id`, `firmware_version`, `test_id`, `test`, `part_number`, `board_revision`, `lot`, `field`/`field_value`, `verdict`, `test_version`, `definition_sha256`, `draft`, `from`/`to`, `measurement`/`value_min`/`value_max`, `deleted` include/exclude; each compared as stated. | COVERED | `ev-raw::test_e2_each_filter_finds_exactly_its_runs_newest_first` |
 | [`E2.across-projects`](procedo_server_contract.md#rule-E2.across-projects) | E2 | Without `project_id`, every project the login may read. | COVERED | `ev-raw::test_e2_without_a_project_searches_every_project_by_run_id_then_project_id` |
 | [`E2.bound-without-measurement-400`](procedo_server_contract.md#rule-E2.bound-without-measurement-400) | E2 | A bound without `measurement`: `400`. | COVERED | `ev-raw::test_e2_each_filter_finds_exactly_its_runs_newest_first` |
 | [`E2.deleted-only`](procedo_server_contract.md#rule-E2.deleted-only) | E2 | `deleted=only` lists the deleted runs with their `deleted_*`. | COVERED | `ev:a_deleted_run_is_kept_with_its_reason_until_purged` |
@@ -448,6 +447,8 @@ By section (COVERED / all):
 | [`L1.kind-order`](procedo_server_contract.md#rule-L1.kind-order) | L1 | The kinds go by their names' code points (`bundle`, `capability`, `config`, …), not by 5.16's table. | COVERED | `pr-raw::test_l1_orders_the_kinds_by_their_names_not_by_the_table` |
 | [`L1.kind-400`](procedo_server_contract.md#rule-L1.kind-400) | L1 | A `kind` that is none of 5.16's: `400`. | COVERED | `pr-raw::test_l1_refuses_a_kind_that_is_none` |
 | [`L2.item`](procedo_server_contract.md#rule-L2.item) | L2 | One item with its manifest and its archive (part, or B2 over 1 MiB); not held: `404`. | COVERED | `lib:a_download_over_other_content_is_a_conflict_and_over_the_same_no_download` |
+| [`L2.manifest`](procedo_server_contract.md#rule-L2.manifest) | L2 | The item read carries its manifest as published, for every kind. | COVERED | `pr-raw::test_every_kind_of_the_library_is_published_listed_and_read` |
+| [`L2.read-twin`](procedo_server_contract.md#rule-L2.read-twin) | L2 | `POST …/{version}/read` answers as the GET, for every kind. | COVERED | `pr-raw::test_every_kind_of_the_library_is_published_listed_and_read` |
 | [`L3.publish`](procedo_server_contract.md#rule-L3.publish) | L3 | Publish one version, its archive alone first when over 1 MiB (owner `library`). | COVERED | `lib:a_version_published_downloads_byte_for_byte_on_another_pc` |
 | [`S1.storages`](procedo_server_contract.md#rule-S1.storages) | S1 | `{instance_id, storages}`; the client finds the active storage there. | COVERED | `pr-raw::test_s1_names_this_server_and_its_storages_without_a_secret` |
 | [`B1.upload`](procedo_server_contract.md#rule-B1.upload) | B1 | Upload one file; `saved` with its version and size. | COVERED | `pr:a_project_created_reads_back_byte_for_byte` |

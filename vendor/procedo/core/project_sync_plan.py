@@ -111,6 +111,7 @@ class Refusal:
     path: str
     side: str  # "local" | "server"
     why: str
+    stays: bool = False  # a file here that is not sent: the server's is left alone too
 
 
 #: The kinds of a :class:`project_origin.Conflict`: what happened here / on the server.
@@ -313,13 +314,16 @@ def plan(
     manifest: Mapping[str, Row],
     *,
     path_budget: int | None = None,
+    staying: frozenset[str] = frozenset(),
 ) -> Plan:
     """What reconciles the working copy and the server. Pure: no I/O, no clock.
 
     All three inputs are keyed by a relative POSIX path as their own side spells
     it; matching is by NFC and folded case (:func:`_index`), because one Windows folder
     cannot hold two names that differ only in case. ``path_budget`` is how long a relative path may be below
-    this working copy (:func:`unsafe`).
+    this working copy (:func:`unsafe`). ``staying``: files here that are never sent
+    (``project_sync_scan.staying``): their path is planned on neither side, for what is there on the
+    server was not deleted here.
     """
     refused: list[Refusal] = []
     conflicts: list[Conflict] = []
@@ -328,7 +332,8 @@ def plan(
     rows = _rows(manifest)
 
     seen = []
-    for key in sorted(set(local) | set(server) | set(rows)):
+    here_only = {name_key(path) for path in staying}
+    for key in sorted((set(local) | set(server) | set(rows)) - here_only):
         here = local.get(key)
         there = server.get(key)
         row = rows.get(key)

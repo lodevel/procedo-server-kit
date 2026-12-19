@@ -13,7 +13,8 @@ even under a deleted test's name. A test without an id has no release and cannot
 altered.
 
 A release file holds the test's documents (a text test: ``procedure_text.md``, ``procedure.json``,
-``test.py``; a code test: its ``openhtf/`` files; both: the ``functions/`` files those import),
+``test.py``, ``equipment.json`` and the ``functions/`` files its ``Call`` steps name; a code test: its ``openhtf/``
+files; both: the ``functions/`` files those import),
 their ``fingerprint`` (``run_provenance.definition_sha256``: what runs) and their ``content``: the
 same documents hashed with the test's name (its visible ``id``, never the hidden one) taken out of
 ``procedure.json`` and of the text's ``# <id>`` line, and their line endings made one, so a
@@ -23,9 +24,6 @@ never trusted.
 
 A test's :class:`State` compares its content with its releases': equal to one, it is that
 release (``v4``); else ``Draft (from v4)``, v4 the latest release; never released, ``Draft``.
-A number ``test.json`` was stamped with before releases existed (``version`` /
-``version_sha256``) counts as a release whose documents were not kept: the test is that number
-while its fingerprint is the stamped one, and the next release is one more.
 
 Where a release is written (:func:`release`): a project on this PC, in its own ``releases/``; a
 working copy of a share, on the share first — :func:`atomic_write.create_bytes` never replaces a
@@ -47,6 +45,7 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -54,6 +53,8 @@ from pathlib import Path
 from . import (
     app_settings,
     atomic_write,
+    equipment_settings,
+    file_cache,
     paths,
     project_local_state,
     project_origin,
@@ -68,7 +69,7 @@ log = logging.getLogger(__name__)
 #: The project's folder of release files: ``releases/<test_id>/vN.json``.
 RELEASES = "releases"
 #: A text test's documents, in its folder.
-TEXT_DOCUMENTS = ("procedure_text.md", "procedure.json", "test.py")
+TEXT_DOCUMENTS = ("procedure_text.md", "procedure.json", "test.py", equipment_settings.FILE)
 
 #: What the user is told when a release is refused.
 SHARE_UNREACHABLE = "The share can't be reached: release it once it's back."
@@ -101,7 +102,7 @@ class Refused(Exception):
 
 @dataclass(frozen=True)
 class Release:
-    """One release of a test, as its file holds it (or a number stamped before releases)."""
+    """One release of a test, as its file holds it."""
 
     number: int
     released_at: str = ""
@@ -110,17 +111,12 @@ class Release:
     note: str = ""
     fingerprint: str = ""
     content: str = ""
-    #: The documents, by their names; None: a number stamped before releases, nothing kept.
+    #: The documents, by their names; None for an altered file (nothing in it is trusted).
     documents: dict[str, bytes] | None = None
     #: Its file does not hold what it says (changed by hand, or not a release): never trusted.
     altered: bool = False
-    #: The documents' format (``test_format.TEXT`` or ``CODE``); "" when none were kept.
+    #: The documents' format (``test_format.TEXT`` or ``CODE``); "" for an altered file.
     fmt: str = ""
-
-    @property
-    def stamped(self) -> bool:
-        """A number from before releases: its documents were not kept."""
-        return self.documents is None and not self.altered
 
 
 @dataclass(frozen=True)
@@ -134,6 +130,10 @@ class State:
     #: A trusted release file holds exactly these documents (its fingerprint is theirs): a run
     #: of them points to that release and keeps no copy of its own.
     held: bool = False
+    #: The numbers of the release files it was read against, and whether one of them was not
+    #: trusted (altered, or not read): what a reader keeping it checks before trusting it again.
+    numbers: tuple[int, ...] = ()
+    untrusted: bool = False
 
     @property
     def label(self) -> str:
@@ -177,7 +177,7 @@ class Preview:
     number: int  # the number the release would take now
     reachable: bool  # the share answers (always True off a share)
     #: The documents changed since the latest release, and those unchanged; None: the latest
-    #: release kept no documents to compare (or the test was never released).
+    #: release's file is altered (or the test was never released).
     changed: tuple[list[str], list[str]] | None
     released_by: str  # who releases (:func:`user`)
     pc: str  # on which PC (:func:`pc_name`)
@@ -188,53 +188,63 @@ class Preview:
 
 def documents(project_root: Path, test: str) -> tuple[str, dict[str, bytes]]:
     """``(format, {name: bytes})``: the documents of *test* as they are now (the module's
-    docstring); ``{}`` when it has none. An unreadable file raises OSError."""
+    docstring), each read once; ``{}`` when it has none. An unreadable file raises OSError."""
+    return read_documents(project_root, test)[:2]
+
+
+def read_documents(
+    project_root: Path,
+    test: str,
+    written: Mapping[Path, bytes] | None = None,
+    read: run_provenance.Reading | None = None,
+) -> tuple[str, dict[str, bytes], str]:
+    """:func:`documents` and the test's hidden id (:func:`test_id_of`), its ``test.json`` read
+    once for its format and its id. *written*: files just written, their bytes by their paths:
+    taken as they are, never read back (Studio's save; its ``test.json`` as the test's row read
+    it just before). *read*: the reading the documents are taken from (one shared by several
+    tests: a ``functions/`` file they run read once); None: a new one holding *written*."""
     root = Path(project_root)
     test_dir = root / "tests" / test
-    fmt = test_format.active_format(test_dir)
+    fmt, _problem, test_id = test_format.read_test(test_dir, file_cache.held(written or {}))
+    read = run_provenance.Reading(dict(written or {})) if read is None else read
     if fmt == test_format.CODE:
-        found = run_provenance.code_files(root, test)
-    else:
-        found = {name: test_dir / name for name in TEXT_DOCUMENTS if (test_dir / name).is_file()}
-        if "test.py" in found:
-            found.update(run_provenance.functions_imported(root, [found["test.py"]]))
-    return fmt, {name: path.read_bytes() for name, path in found.items()}
+        return fmt, run_provenance.code_documents(root, test, read), test_id
+    return fmt, run_provenance.text_documents(root, test_dir, TEXT_DOCUMENTS, read), test_id
 
 
 def fingerprint_of(fmt: str, docs: dict[str, bytes]) -> str:
     """What runs of *docs*, as ``run_provenance.definition_sha256`` hashes it on disk."""
     if fmt == test_format.CODE:
         return run_provenance.code_digest(docs) if test_format.CODE_SCRIPT in docs else ""
-    if "procedure.json" not in docs or "test.py" not in docs:
-        return ""
-    return run_provenance.text_digest(docs["procedure.json"], docs["test.py"])
+    return run_provenance.text_definition_digest(docs)
 
 
-def content_of(docs: dict[str, bytes]) -> str:
+def content_of(docs: dict[str, bytes], read: run_provenance.Reading | None = None) -> str:
     """sha256 over *docs* with the test's name (its visible id) taken out and one line ending;
-    ``""`` for none."""
+    ``""`` for none. *read*: the reading *docs* were read with (its ``procedure.json`` parsed
+    already: not parsed again)."""
     if not docs:
         return ""
-    h = hashlib.sha256()
+    h, read = hashlib.sha256(), read or run_provenance.Reading()
     for name in sorted(docs):
-        data = _without_id(name, docs[name]).replace(b"\r\n", b"\n")
+        data = _without_id(name, docs[name], read).replace(b"\r\n", b"\n")
         h.update(f"{name}\0{len(data)}\0".encode())
         h.update(data)
     return h.hexdigest()
 
 
-def _without_id(name: str, data: bytes) -> bytes:
+def _without_id(name: str, data: bytes, read: run_provenance.Reading) -> bytes:
     """*data* of the document *name* without the test's id: ``procedure.json`` without its
     top-level ``"id"`` (written again in one spelling: a rename rewrites the file), the text
-    without its ``# <id>`` first line (``test_id.force_text_id_line``'s rule). A document that
+    without its ``# <id>`` first line (``test_key.force_text_id_line``'s rule). A document that
     does not parse is kept as it is."""
     if name == "procedure.json":
         try:
-            parsed = json.loads(data.decode("utf-8-sig"))
+            parsed = read.parsed(data)
         except ValueError:
             return data
-        if isinstance(parsed, dict):
-            parsed.pop("id", None)
+        if isinstance(parsed, dict):  # shared (parsed once): a copy without the id
+            parsed = {key: value for key, value in parsed.items() if key != "id"}
         return json.dumps(parsed, sort_keys=True, ensure_ascii=False).encode("utf-8")
     if name == "procedure_text.md":
         first, newline, rest = data.partition(b"\n")
@@ -248,7 +258,7 @@ def changed_documents(
     docs: dict[str, bytes], release: Release
 ) -> tuple[list[str], list[str]] | None:
     """``(changed, unchanged)``: the names of *docs* (and of *release*'s documents they no
-    longer have) that differ from *release*'s, the id taken out; None when it kept none."""
+    longer have) that differ from *release*'s, the id taken out; None for an altered file."""
     if release.documents is None:
         return None
     kept = release.documents
@@ -299,7 +309,12 @@ def numbers_in(release_folder: Path) -> list[int]:
 def read_releases(project_root: Path, test: str) -> list[Release]:
     """*test*'s release files, oldest first, each checked (:attr:`Release.altered`); none for a
     test without an id."""
-    test_id = test_id_of(project_root, test)
+    return releases_by_id(project_root, test_id_of(project_root, test))
+
+
+def releases_by_id(project_root: Path, test_id: str) -> list[Release]:
+    """:func:`releases_of` the id a test's ``test.json`` held, read already; none for "" (a test
+    without one)."""
     return releases_of(project_root, test_id) if test_id else []
 
 
@@ -376,29 +391,23 @@ def release_record(
     note: str = "",
     released_by: str = "",
     pc: str = "",
-    stamped: bool = False,
 ) -> dict:
     """What the file of release *number* of *test* (its name then; *test_id* its hidden id)
-    holding *docs* records (*stamped*: the number was given before releases existed, and the
-    file is written for it now — with no time, person or PC, so every PC that writes it writes
-    the same bytes and the sync never meets two of them)."""
-    record = {
+    holding *docs* records."""
+    return {
         "test": test,
         "test_id": test_id,
         "version": number,
         "format": fmt,
-        "released_at": "" if stamped else now_text(),
-        "released_by": "" if stamped else released_by,
-        "pc": "" if stamped else pc,
-        "machine_id": "" if stamped else app_settings.get_machine_id(),
+        "released_at": now_text(),
+        "released_by": released_by,
+        "pc": pc,
+        "machine_id": app_settings.get_machine_id(),
         "note": note,
         "fingerprint": fingerprint_of(fmt, docs),
         "content": content_of(docs),
         "documents": {name: encoded(docs[name]) for name in sorted(docs)},
     }
-    if stamped:
-        record["numbered_before_releases"] = True
-    return record
 
 
 def record_bytes(record: dict) -> bytes:
@@ -423,71 +432,77 @@ def release_number(name: str) -> int | None:
 # ---- The state -------------------------------------------------------------------------------
 
 
-def stamped_before(project_root: Path, test: str, releases: list[Release]) -> Release | None:
-    """The number ``test.json`` was stamped with before releases, as a release that kept no
-    documents; None when it has none, or a release file of that number holds it now."""
-    held = test_format.read_version(Path(project_root) / "tests" / test)
-    if held is None or held[0] in {r.number for r in releases}:
-        return None
-    return Release(held[0], fingerprint=held[1])
+def state(
+    project_root: Path,
+    test: str,
+    written: Mapping[Path, bytes] | None = None,
+    read: run_provenance.Reading | None = None,
+) -> State:
+    """What *test*'s files are now (:class:`State`); *written*, *read*: as :func:`read_documents`
+    takes them. An unreadable document raises OSError."""
+    read = run_provenance.Reading(dict(written or {})) if read is None else read
+    fmt, docs, test_id = read_documents(project_root, test, written, read)
+    return state_of(project_root, test, fmt, docs, releases_by_id(project_root, test_id), read)
 
 
-def state(project_root: Path, test: str) -> State:
-    """What *test*'s files are now (:class:`State`). An unreadable document raises OSError."""
-    fmt, docs = documents(project_root, test)
-    return state_of(project_root, test, fmt, docs)
-
-
-def state_of(project_root: Path, test: str, fmt: str, docs: dict[str, bytes]) -> State:
+def state_of(
+    project_root: Path,
+    test: str,
+    fmt: str,
+    docs: dict[str, bytes],
+    releases: list[Release] | None = None,
+    read: run_provenance.Reading | None = None,
+) -> State:
     """What *docs* (*test*'s documents, of format *fmt*, as :func:`documents` read them) are
-    against *test*'s releases: the state of a run of exactly those bytes."""
-    releases = read_releases(project_root, test)
-    before = stamped_before(project_root, test, releases)
-    content, fingerprint = content_of(docs), fingerprint_of(fmt, docs)
+    against *test*'s releases: the state of a run of exactly those bytes. *releases*: the test's
+    releases, read already (:func:`releases_by_id`); None: read now. *read*: the reading *docs*
+    were read with (:func:`content_of`)."""
+    if releases is None:
+        releases = read_releases(project_root, test)
+    content, fingerprint = content_of(docs, read), fingerprint_of(fmt, docs)
     equal = [r.number for r in releases if not r.altered and content and r.content == content]
-    if before is not None and fingerprint and before.fingerprint == fingerprint:
-        equal.append(before.number)
-    numbers = [r.number for r in releases] + ([before.number] if before is not None else [])
+    numbers = [r.number for r in releases]
     number = max(equal) if equal else None
     held = bool(fingerprint) and any(
         r.number == number and not r.altered and r.fingerprint == fingerprint for r in releases
     )
-    return State(number, max(numbers) if numbers else None, fingerprint, content, held)
+    untrusted = any(r.altered for r in releases)
+    latest = max(numbers) if numbers else None
+    return State(number, latest, fingerprint, content, held, tuple(numbers), untrusted)
 
 
-def latest(project_root: Path, test: str) -> int | None:
+def latest(project_root: Path, test: str, test_id: str = "") -> int | None:
     """*test*'s latest release number now (:attr:`State.latest`): its release files' (under its
-    id) and a number stamped before releases, read without its documents; None: never released.
-    A folder that cannot be read raises OSError."""
-    found = folder(project_root, test)
-    numbers = numbers_in(found) if found is not None else []
-    held = test_format.read_version(Path(project_root) / "tests" / test)
-    if held is not None:
-        numbers.append(held[0])
-    return max(numbers, default=None)
+    id: *test_id* when the caller knows it, else read from its ``test.json``), read without their
+    documents; None: never released. A folder that cannot be read raises OSError."""
+    found = folder_of(project_root, test_id) if test_id else folder(project_root, test)
+    return max(numbers_in(found) if found is not None else [], default=None)
 
 
 def release_documents(
     project_root: Path, test_id: str, number: int, fingerprint: str
 ) -> dict[str, bytes] | None:
     """The documents release *number* of the test whose id is *test_id* holds, when its file is
-    there, trusted and holds what ran with *fingerprint*; None otherwise (a release made before
-    releases kept documents, one changed by hand, or another *number* made on another PC before
-    releases). The test's folder may be gone: a deleted test's releases stay under its id."""
+    there, trusted and holds what ran with *fingerprint*; None otherwise (no such file, one
+    changed by hand, or one holding other documents). The test's folder may be gone: a deleted
+    test's releases stay under its id."""
     path = folder_of(project_root, test_id) / f"v{number}.json"
     if not fingerprint or not path.is_file():
         return None
     found = _read(path, number, test_id)
-    if found.altered or found.documents is None or found.fingerprint != fingerprint:
+    if found.altered or found.fingerprint != fingerprint:
         return None
     return found.documents
 
 
 def history(project_root: Path, test: str) -> list[Release]:
-    """*test*'s releases, newest first, with the number stamped before releases (*Versions…*)."""
-    releases = read_releases(project_root, test)
-    before = stamped_before(project_root, test, releases)
-    return sorted(releases + ([before] if before else []), key=lambda r: -r.number)
+    """*test*'s releases, newest first (*Versions…*)."""
+    return newest_first(read_releases(project_root, test))
+
+
+def newest_first(releases: list[Release]) -> list[Release]:
+    """*releases* (a test's, read already), newest first."""
+    return sorted(releases, key=lambda r: -r.number)
 
 
 # ---- Releasing -------------------------------------------------------------------------------
@@ -509,17 +524,14 @@ def _answers(share: Path) -> bool:
     return paths.unreachable(share) is None and paths.is_dir_quiet(share)
 
 
-def _next_number(project_root: Path, test: str, test_id: str, place: Where) -> int:
-    """One more than every number *test* (whose id is *test_id*) has had: on the share (for a
-    copy of one), in the project, and stamped before releases. Never a number given before.
-    Raises OSError when the share does not answer."""
+def _next_number(project_root: Path, test_id: str, place: Where) -> int:
+    """One more than every number the test whose id is *test_id* has had: on the share (for a
+    copy of one) and in the project. Never a number given before. Raises OSError when the share
+    does not answer."""
     roots = [Path(project_root)] + ([place.share] if place.kind == SHARE else [])
     numbers = []
     for root in roots:
         numbers += numbers_in(folder_of(root, test_id))
-    held = test_format.read_version(Path(project_root) / "tests" / test)
-    if held is not None:
-        numbers.append(held[0])
     return max(numbers, default=0) + 1
 
 
@@ -528,18 +540,18 @@ def preview(project_root: Path, test: str) -> Preview:
     on the share for a copy of one), the documents changed since the latest release. Touches
     the share: never on the GUI thread. Raises :class:`Refused` for a test without an id
     (:data:`NO_TEST_ID`)."""
-    test_id = test_id_of(project_root, test)
+    fmt, docs, test_id = read_documents(project_root, test)
     if not test_id:
         raise Refused(NO_TEST_ID)
-    fmt, docs = documents(project_root, test)
-    now = state_of(project_root, test, fmt, docs)
+    releases = releases_of(project_root, test_id)
+    now = state_of(project_root, test, fmt, docs, releases)
     place = where(project_root)
     reachable = place.kind != SHARE or _answers(place.share)
     try:
-        number = _next_number(project_root, test, test_id, place if reachable else Where(LOCAL))
+        number = _next_number(project_root, test_id, place if reachable else Where(LOCAL))
     except OSError:
-        reachable, number = False, _next_number(project_root, test, test_id, Where(LOCAL))
-    latest = next((r for r in history(project_root, test) if r.number == now.latest), None)
+        reachable, number = False, _next_number(project_root, test_id, Where(LOCAL))
+    latest = next((r for r in releases if r.number == now.latest), None)
     changed = changed_documents(docs, latest) if latest is not None else None
     return Preview(now, place, number, reachable, changed, user(), pc_name())
 
@@ -557,11 +569,22 @@ class Releasable:
 def releasable(project_root: Path, test: str) -> Releasable:
     """*test*'s id, documents and state, once it can be released as it is now. Raises
     :class:`Refused`: no id (:data:`NO_TEST_ID`), nothing runs, the files are a release."""
-    test_id = test_id_of(project_root, test)
+    fmt, docs, test_id = read_documents(project_root, test)
     if not test_id:
         raise Refused(NO_TEST_ID)
-    fmt, docs = documents(project_root, test)
-    now = state_of(project_root, test, fmt, docs)
+    if fmt == test_format.TEXT:
+        try:
+            from . import bench_inventory, pack_extractors
+
+            settings = bench_inventory.settings_from_documents(docs)
+            if settings is not None and "procedure.json" in docs and "test.py" in docs:
+                procedure = pack_extractors.procedure_from_bytes(docs["procedure.json"])
+                bench_inventory.check_generation(
+                    project_root, procedure, settings, docs["test.py"].decode("utf-8")
+                )
+        except (OSError, UnicodeError) as exc:
+            raise Refused(str(exc)) from exc
+    now = state_of(project_root, test, fmt, docs, releases_by_id(project_root, test_id))
     if not now.fingerprint:
         raise Refused(NOTHING_RUNS)
     if now.number is not None:
@@ -606,7 +629,7 @@ def release(project_root: Path, test: str, note: str = "", released_by: str | No
 
     try:
         target.mkdir(parents=True, exist_ok=True)
-        number, data = _create(target, _next_number(root, test, test_id, place), made)
+        number, data = _create(target, _next_number(root, test_id, place), made)
     except OSError as exc:
         if place.kind == SHARE and not _answers(place.share):
             raise Refused(SHARE_UNREACHABLE) from exc
@@ -639,29 +662,6 @@ def _copy_into(path: Path, data: bytes) -> None:
         log.warning("%s is in the working copy already; the sync settles it", path)
     except OSError as exc:
         log.warning("%s is on the share, not in the working copy yet: %s", path, exc)
-
-
-def keep_stamped(project_root: Path, test: str) -> bool:
-    """The number *test* was stamped with before releases, kept as a release file in the
-    project while its files are still that number's (before a rename takes the name it was
-    stamped with out of them): ``releases/<test_id>/vN.json`` written once. Whether it wrote
-    one; never for a test without an id."""
-    root = Path(project_root)
-    test_id = test_id_of(root, test)
-    if not test_id:
-        return False
-    fmt, docs = documents(root, test)
-    before = stamped_before(root, test, releases_of(root, test_id))
-    if before is None or not docs or before.fingerprint != fingerprint_of(fmt, docs):
-        return False
-    target = folder_of(root, test_id)
-    target.mkdir(parents=True, exist_ok=True)
-    data = release_bytes(test, test_id, before.number, fmt, docs, stamped=True)
-    try:
-        atomic_write.create_bytes(target / f"v{before.number}.json", data)
-    except FileExistsError:
-        return False
-    return True
 
 
 def user() -> str:

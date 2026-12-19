@@ -80,7 +80,7 @@ from .project_sync_plan import (
     Plan,
 )
 from .project_sync_report import SyncReport
-from .project_sync_scan import local_now, local_path
+from .project_sync_scan import local_now, local_path, outgoing
 from .project_sync_transfer import land_part, part_of, record
 from .project_sync_trash import grave_name, move_aside, take_out
 
@@ -93,8 +93,9 @@ MISSING_BUNDLE = f"{BUNDLE_DIR}/"
 
 
 def server_version(ref: FileRef) -> Stamp:
-    """A file's stamp on a server that versions its files: its size and its version."""
-    return Stamp(ref.size, 0.0, ref.version)
+    """A file's stamp on a server that versions its files: its size, when it was stored and its
+    version."""
+    return Stamp(ref.size, ref.mtime, ref.version)
 
 
 # ---------------------------------------------------------------------------
@@ -102,12 +103,14 @@ def server_version(ref: FileRef) -> Stamp:
 # ---------------------------------------------------------------------------
 
 
-def scan(working_copy: Path, refused: list | None = None) -> tuple[dict[str, Stamp], dict]:
+def scan(
+    working_copy: Path, refused: list | None = None, known: dict[str, Row] | None = None
+) -> tuple[dict[str, Stamp], dict]:
     """The working copy's files the sync carries, and its ``bundle/`` files by their path in
     the folder (``releases/`` is written from the server, never read here)."""
     files: dict[str, Stamp] = {}
     bundle: dict[str, Stamp] = {}
-    for rel, stamp in project_sync.scan_local(working_copy, refused=refused).items():
+    for rel, stamp in project_sync.scan_local(working_copy, refused=refused, known=known).items():
         if not is_object(rel):
             files[rel] = stamp
         elif rel.split("/", 1)[0].casefold() == BUNDLE_DIR:
@@ -165,7 +168,7 @@ def drafts(working_copy: Path, paths: Iterable[str]) -> list[Draft]:
             functions.add(path)
     root = Path(working_copy) / TESTS_DIR
     candidates = set(tests)
-    if functions:  # which tests import them is read from every test's documents
+    if functions:  # which tests import or Call them is read from every test's documents
         candidates |= {p.name for p in root.iterdir() if p.is_dir()} if root.is_dir() else set()
     made = []
     for test in sorted(t for t in candidates if (root / t).is_dir()):
@@ -267,7 +270,8 @@ def ref(read: Read, rel: str) -> FileRef:
     if rel in read.refs:
         return read.refs[rel]
     stamp = read.listing[rel]
-    return FileRef(rel, stamp.version, stamp.size, store_id=read.stores.get(stamp.version))
+    store = read.stores.get(stamp.version)
+    return FileRef(rel, stamp.version, stamp.size, store_id=store, mtime=stamp.mtime)
 
 
 def needs_whole(read: Read, made: Plan) -> bool:
@@ -475,7 +479,7 @@ def changes_of(
             try:
                 src = local_path(working_copy, action.path)
                 stat = src.stat()
-                data = src.read_bytes()
+                data = outgoing(action.path, src.read_bytes())
             except (OSError, EvidenceError) as exc:
                 report.skipped.append((action.path, str(typed_failure(exc))))
                 continue

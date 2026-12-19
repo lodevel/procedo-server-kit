@@ -331,15 +331,6 @@ def ensure_project_id_locked(project_path: Path) -> str:
     return winner
 
 
-def new_project_id(project_path: Path) -> str:
-    """A NEW identity for the project at ``project_path``, in place of the one it has — a copy made
-    by hand (Explorer) carries its original's id, and the one-time converter gives the copy its own
-    (procedo.core.convert_records); the original keeps its id. Raises OSError when the config
-    cannot be written."""
-    with project_config_lock(project_path):
-        return _mint(project_path / _CONFIG)
-
-
 def ensure_project_id(project_path: Path) -> str:
     """Return the project's id, minting it in a critical section when absent.
 

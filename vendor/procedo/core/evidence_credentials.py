@@ -49,11 +49,16 @@ import base64
 import binascii
 import logging
 import os
-from pathlib import PureWindowsPath
+import threading
+from collections.abc import Callable
+from dataclasses import asdict
+from functools import partial
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from . import app_settings, evidence_known_hosts
-from .evidence_store import EvidenceError, SignIn
+from . import app_settings, evidence_known_hosts, evidence_signed_in, workers
+from .evidence_store import VERIFIED, EvidenceError, SignIn
+from .sign_in_protection import Protection
 
 log = logging.getLogger(__name__)
 
@@ -61,6 +66,8 @@ SECTION = "evidence_credentials"
 #: An SSH server's entry may also name the private key file this PC signs in with
 #: (encrypted like the secret, which is then its passphrase).
 KEY_FILE = "key_file"
+#: The connection an entry was saved for, when it is not the verified, encrypted one.
+PROTECTION = "protection"
 DPAPI = "dpapi"
 PLAINTEXT = "plaintext"
 PLAINTEXT_WARNING = (
@@ -170,8 +177,7 @@ def decode_secret(stored: str, identity: str) -> str:
 
 
 def _entries(data: dict[str, Any] | None = None) -> dict[str, Any]:
-    found = (data if data is not None else app_settings.load_app_settings()).get(SECTION)
-    return found if isinstance(found, dict) else {}
+    return app_settings.typed(SECTION, dict, {}, data)
 
 
 def _entry(identity: str) -> dict[str, Any]:
@@ -200,52 +206,197 @@ def has_secret(identity: str) -> bool:
 def key_file_for(identity: str) -> str:
     """The private key file this PC signs in to the server *identity* with, ``""`` when it
     signs in with a password (an SFTP server, slice 6b: chosen per PC, never in a project)."""
-    return decode_secret(str(_entry(identity).get(KEY_FILE) or ""), identity)
+    return _key_file_in(_entry(identity), identity)
+
+
+def key_in_project(identity: str) -> str:
+    """What to tell the user whose key file for *identity* lies in a project (``""``: it does
+    not). Off the GUI thread: it looks for the project around the file."""
+    held = key_file_for(identity)
+    for folder in Path(held).parents if held else ():
+        if (folder / "config" / "config.json").is_file():
+            return (
+                f"This key file is inside the project {folder.name}: it is never copied, exported "
+                "or synced with it. Better keep it outside, in your own .ssh folder."
+            )
+    return ""
+
+
+def _key_file_in(entry: dict[str, Any], identity: str) -> str:
+    return decode_secret(str(entry.get(KEY_FILE) or ""), identity)
+
+
+def _belongs(entry: dict[str, Any], identity: str, user: str, key_file: str | None) -> bool:
+    """Whether the secret stored in *entry* is the one for *user* signing in with *key_file*
+    (``""``: with the password; ``None``: a server that takes no key file). The one rule, of
+    Save and of Test sign-in."""
+    if str(entry.get("user") or "") != user:
+        return False
+    return key_file is None or _signs_in_with(entry, identity, key_file)
+
+
+def _signs_in_with(entry: dict[str, Any], identity: str, key_file: str) -> bool:
+    """Whether the stored *entry* is for *key_file* (``""``: for the password), however its path
+    is written."""
+    try:
+        held = _key_file_in(entry, identity)
+    except EvidenceError:  # a key file this PC cannot read is not the one picked now
+        return False
+    if not held or not key_file:
+        return held == key_file
+    return _spelled(held) == _spelled(key_file)
+
+
+def _spelled(path: str) -> str:
+    return os.path.normcase(os.path.normpath(path))
+
+
+def effective_user(identity: str, typed: str) -> str:
+    """The user a settings page means: the one *typed*, else the one saved for *identity*."""
+    return typed.strip() or user_for(identity)
+
+
+def entered(
+    identity: str, user: str, typed: str, shown: Protection, *, key_file: str | None = None
+) -> SignIn:
+    """What *Test sign-in* of a settings page signs in with: what is typed there, else what is
+    stored for the same user and the same way of signing in (:func:`_belongs`), over the
+    connection that page shows (*shown*), as *Save sign-in* would keep it. A sign-in this PC
+    cannot read is ``auth`` (:func:`decode_secret`), never an empty password."""
+    entry = _entry(identity)
+    user, secret = effective_user(identity, user), typed
+    if not typed:
+        if not key_file:
+            _key_file_in(entry, identity)  # raises: no key file was picked instead of it
+        if _belongs(entry, identity, user, key_file):
+            secret = decode_secret(str(entry.get("secret") or ""), identity)
+    return SignIn(
+        user,
+        secret,
+        key_file=key_file or "",
+        host_key=evidence_known_hosts.pinned(identity),
+        saved_for=shown,
+    )
+
+
+def _saved_for(entry: dict[str, Any]) -> Protection:
+    """The connection *entry* was saved for; one that says nothing, the verified one."""
+    kept = entry.get(PROTECTION)
+    kept = kept if isinstance(kept, dict) else {}
+    return Protection(
+        plain=kept.get("plain") is True,
+        ca_bundle=str(kept.get("ca_bundle") or ""),
+        proxy=str(kept.get("proxy") or ""),
+    )
+
+
+def saved_for(identity: str) -> Protection:
+    """The connection this endpoint's sign-in was saved for (``evidence_store.signed``)."""
+    return _saved_for(_entry(identity))
+
+
+_SHOWN = threading.local()
+
+
+def as_shown(identity: str, shown: Protection, fn: Callable[..., Any]) -> Callable[..., Any]:
+    """*fn*, run with the sign-in of *identity* going out over *shown* on that thread alone: the
+    connection Settings ▸ Server shows, tried by its Check access before anything is saved."""
+
+    def run(*args: Any, **kwargs: Any) -> Any:
+        _SHOWN.over = (identity, shown)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            del _SHOWN.over
+
+    return run
+
+
+#: What was saved for each server when this process first connected to it, until it changes: a
+#: new password, key or connection, or none any more.
+_used: dict[str, dict[str, Any]] = {}
+
+
+def _changed(identity: str) -> bool:
+    """Whether what was used to connect to *identity* is no longer what is saved (said once)."""
+    if _used.get(identity, entry := _entry(identity)) == entry:
+        return False
+    _used.pop(identity, None)
+    return True
+
+
+def _follow_the_other_app() -> None:
+    """On the settings-watch thread, when the settings file changed from outside: what is signed in
+    with a sign-in the other app changed or removed is closed, as :func:`save` and :func:`remove`
+    do here."""
+    for identity in filter(_changed, list(_used)):
+        workers.submit(partial(evidence_signed_in.close, identity), name="former-sign-in")
+
+
+app_settings.on_outside_change(_follow_the_other_app)
 
 
 def lookup(identity: str) -> SignIn:
     """The ``Credentials`` callable ``open_store`` forwards to a backend:
-    ``(user, password)`` for this endpoint, ``("", "")`` when none is stored — with, for an SSH
-    server, the key file it signs in with and the host key this PC confirmed for it
-    (:class:`evidence_store.SignIn`)."""
+    ``(user, password)`` for this endpoint, ``("", "")`` when none is stored — with the
+    connection it was saved for and, for an SSH server, the key file it signs in with and the
+    host key this PC confirmed for it (:class:`evidence_store.SignIn`)."""
     entry = _entry(identity)
+    _used.setdefault(identity, entry)
+    tried, shown = getattr(_SHOWN, "over", ("", VERIFIED))
     return SignIn(
         str(entry.get("user") or ""),
         decode_secret(str(entry.get("secret") or ""), identity),
-        key_file=key_file_for(identity),
+        key_file=_key_file_in(entry, identity),
         host_key=evidence_known_hosts.pinned(identity),
+        saved_for=shown if tried == identity else _saved_for(entry),
     )
 
 
-def save(identity: str, user: str, secret: str | None, *, key_file: str | None = None) -> None:
+def save(
+    identity: str,
+    user: str,
+    secret: str | None,
+    *,
+    key_file: str | None = None,
+    shown: Protection = VERIFIED,
+) -> None:
     """Store (or replace) this endpoint's credential. The secret is encoded here and
     never logged.
 
     ``secret=None`` keeps whatever is stored (the editor never reads a password back
     into its field, so an untouched field must not wipe one); ``""`` stores "no
     password" — the store then signs in with an empty one and the server's refusal
-    surfaces as ``auth``, which is the honest outcome of an empty field.
+    surfaces as ``auth``, which is the honest outcome of an empty field. An empty *user* is the
+    stored one, as *Test sign-in* takes it (:func:`entered`).
 
     ``key_file`` (an SSH server): the private key file to sign in with, encrypted like the
     secret, which is then the key's passphrase; ``""`` signs in with the password again and
-    ``None`` keeps what is stored.
+    ``None`` keeps what is stored. A stored secret is only kept for the user and the way of
+    signing in it was saved for (:func:`_belongs`).
+
+    ``shown``: the connection the page saving it shows, remembered with it: the secret goes out
+    over that one (``evidence_store.signed``). What is open with the former sign-in is closed,
+    here and in the other running app; an operation at work finishes.
     """
     if not identity:
         raise EvidenceError("invalid", "a credential needs the endpoint it belongs to")
     blob = None if secret is None else encode_secret(secret, identity)
     key_blob = None if key_file is None else encode_secret(key_file.strip(), identity)
-    wanted = user.strip()
+    wanted = effective_user(identity, user)
 
     def mutate(data: dict[str, Any]) -> Any:
         entries = dict(_entries(data))
         held = entries.get(identity) if isinstance(entries.get(identity), dict) else {}
-        entry = {
-            "user": wanted,
-            "secret": str(held.get("secret") or "") if blob is None else blob,
-        }
+        kept = str(held.get("secret") or "")
+        if not _belongs(held, identity, wanted, key_file if key_file is None else key_file.strip()):
+            kept = ""
+        entry = {"user": wanted, "secret": kept if blob is None else blob}
         kept_key = str(held.get(KEY_FILE) or "") if key_blob is None else key_blob
         if kept_key:
             entry[KEY_FILE] = kept_key
+        if shown != VERIFIED:
+            entry[PROTECTION] = asdict(shown)
         entries[identity] = entry
         data[SECTION] = entries
 
@@ -269,11 +420,14 @@ def save(identity: str, user: str, secret: str | None, *, key_file: str | None =
             f"the credential for {identity} was not stored — check that "
             f"{app_settings.get_app_settings_file()} is writable",
         )
+    if _changed(identity):
+        evidence_signed_in.close(identity)  # the next operation signs in with what was saved
     log.info("Evidence credential saved for %s (user %r)", identity, wanted)
 
 
 def remove(identity: str) -> bool:
-    """Forget this endpoint's credential. True when one was there."""
+    """Forget this endpoint's credential, and close what is signed in with it, here and in the other
+    running app (:func:`_follow_the_other_app`). True when one was there."""
 
     def mutate(data: dict[str, Any]) -> Any:
         entries = dict(_entries(data))
@@ -283,14 +437,29 @@ def remove(identity: str) -> bool:
 
     if not app_settings.update_app_settings(mutate):  # merge-safe, like save
         return False
+    _used.pop(identity, None)
+    evidence_signed_in.close(identity)  # nothing goes on under it
     log.info("Evidence credential removed for %s", identity)
     return True
 
 
-def describe(key: str, where: str, secret: str = "password") -> str:
+def describe(
+    key: str, where: str, secret: str = "password", *, shown: Protection | None = None
+) -> str:
     """One line for the GUI: which sign-in the server at *key* will use, and how it is
     held — the server named *where* (its address, never the key), its secret called
-    *secret* (``token`` for the web server). Never the secret, and never its length."""
+    *secret* (``token`` for the web server). Never the secret, and never its length. *shown*:
+    the connection the settings page shows, said when the sign-in was saved for another."""
+    held = _held(key, where, secret)
+    if shown is None or not _entry(key) or saved_for(key) == shown:
+        return held
+    return f"{held} It uses the connection settings it was saved with, not those shown: {USE_SHOWN}"
+
+
+USE_SHOWN = "click Save sign-in to use these."
+
+
+def _held(key: str, where: str, secret: str) -> str:
     if not key:
         return "No server yet."
     entry = _entry(key)
@@ -298,7 +467,14 @@ def describe(key: str, where: str, secret: str = "password") -> str:
         return f"No sign-in saved for {where}."
     user = str(entry.get("user") or "")
     who = f"Saved for {user} at {where}" if user else f"Saved for {where}"
-    how = "encrypted with Windows DPAPI" if dpapi_available() else PLAINTEXT_WARNING
+    sealed = str(entry.get("secret") or "").startswith(f"{DPAPI}:")
+    how = (
+        "encrypted with Windows DPAPI"
+        if sealed
+        else "stored in clear (copied from another PC): type it again and Save sign-in"
+        if dpapi_available()
+        else PLAINTEXT_WARNING
+    )
     if entry.get(KEY_FILE):  # named by its file name, never its path's folders or contents
         try:
             name = PureWindowsPath(key_file_for(key)).name

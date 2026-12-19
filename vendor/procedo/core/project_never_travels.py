@@ -10,6 +10,11 @@ plans none of them (``project_sync_plan``), a move or a copy leaves them behind
 (``project_relocate``), Studio's *Duplicate Test* does not copy them (:func:`bench_state`),
 and a server refuses them (``procedo_server_contract.md`` §5.2, rule P11).
 
+**A file that may hold an AI provider's key** (:func:`may_hold_key`): the ``opencode.json`` an
+older Studio kept in a project. It is left out like the others, but it is this app's own rule, not
+the contract's: a server is not asked to refuse it. A private key file is known by its content, not
+its path: :mod:`project_key_files`.
+
 **Objects** (:data:`OBJECT_DIRS`): ``bundle/`` and ``releases/`` travel as objects of their
 own, never as files, over a storage read by what changed.
 
@@ -96,6 +101,9 @@ _BENCH_FILES = frozenset(
 #: not the project: carried up, every other PC would receive half a test.
 SET_ASIDE_WORDS = ("deleting", "copying")
 _SET_ASIDE = re.compile(r"\..+\.(?:" + "|".join(SET_ASIDE_WORDS) + r")\d*")
+#: Studio's *New test* writes a test into ``.<name>.new-<8 hex digits>`` and gives it its name
+#: once whole (``procedo.studio.core.project_manager``): one stopped mid-way leaves half a test.
+_BEING_MADE = re.compile(r"\..+\.new-[0-9a-f]{8}")
 
 
 def bench_state(name: str) -> bool:
@@ -169,6 +177,12 @@ EXCLUSIONS: tuple[Excluded, ...] = (
         tuple(f".T1.{word}{n}" for word in SET_ASIDE_WORDS for n in ("", "2")),
     ),
     Excluded(
+        AT_ANY_DEPTH,
+        lambda name: _BEING_MADE.fullmatch(name) is not None,
+        "{name} is a test Studio is still making, under a hidden name",
+        (".T1.new-3f9c2a1e",),
+    ),
+    Excluded(
         AS_FILE,
         _one_of(_BENCH_FILES),
         "{name} is one bench's own working state, rewritten as it works",
@@ -187,6 +201,14 @@ EXCLUSIONS: tuple[Excluded, ...] = (
         ("procedure.json.bak",),
     ),
 )
+
+
+def may_hold_key(path: str) -> bool:
+    """Whether *path* is an ``opencode.json`` (or ``.jsonc``) of the project (in any case), which
+    may hold an AI provider's key in clear. Not one in ``bundle/``: that is what its packs
+    shipped, signed."""
+    parts = path.casefold().split("/")
+    return parts[-1] in ("opencode.json", "opencode.jsonc") and parts[0] != "bundle"
 
 
 def exclusion(path: str) -> str:
@@ -212,7 +234,7 @@ def exclusion(path: str) -> str:
             for entry in EXCLUSIONS:
                 if entry.where == where and entry.takes(name):
                     return entry.why.format(name=name)
-    return ""
+    return "opencode.json may hold an AI provider's key" if may_hold_key(path) else ""
 
 
 #: The folders of a project that travel as objects, never as files, over a storage read by

@@ -26,7 +26,7 @@ from .annotation_entries import (
 )
 from .evidence_board import segments
 from .evidence_store import ArtifactInfo, EvidenceError
-from .report_export import text_file_bytes
+from .report_export import RECORD_BYTES
 
 log = logging.getLogger(__name__)
 
@@ -63,6 +63,21 @@ def load_result_metadata(
     if not isinstance(raw, dict):
         return None
     return {**current_data(raw.get("entries") or []), "execution": raw.get("execution", {})}
+
+
+def entry_ids(meta: dict[str, Any] | None) -> frozenset[str]:
+    """The ids of an annotation's entries: what its comments, verdicts and their history are made
+    of. A read made while a queued save went up may hold one entry twice (the store's copy and
+    the queued one, :func:`outbox_reads.read_annotation`): it counts once."""
+    return frozenset(e.get("entry_id", "") for e in (meta or {}).get("entries") or [])
+
+
+def newest(*metas: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Of one run's annotations read at different times, the newest: the one holding the most
+    entries, by id (an entry is only ever added, :mod:`annotation_entries`); the first on a tie,
+    None when none was read."""
+    read = [meta for meta in metas if isinstance(meta, dict)]
+    return max(read, key=lambda meta: len(entry_ids(meta)), default=None)
 
 
 def _identity(store: EvidenceStore) -> tuple[str, str]:
@@ -255,7 +270,7 @@ def save_global_draft(
     if by:
         data[evidence_draft.SAVED_BY] = by
     name = global_draft_name(board)
-    body = text_file_bytes(json.dumps(data, indent=2))
+    body = RECORD_BYTES["draft"](data)
     store.write_artifact(
         "draft",
         project_id,

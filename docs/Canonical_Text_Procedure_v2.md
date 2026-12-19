@@ -34,7 +34,7 @@ A canonical procedure is a Markdown file with these sections in order:
 
 ## Authoring surface
 
-Section ownership is declared in the pack's `rules_index.json` (`section_ownership`): each section is owned by the **parser** or the **LLM**. By default the parser owns the `# <TEST_ID>` line, the optional `## Title` and `## Description` sections, and `## Meta`; the LLM authors `## Equipment`, `## Steps`, and `## Expected`. The LLM emits only LLM-owned sections. **Parser-owned sections are reconstructed by the parser** (autocreated or preserved) — if the LLM emits one anyway it is **ignored and regenerated, with no error**. Reconstructing `## Meta` is field-level: the parser preserves `format_version` from the prior procedure (defaulting to `"2.0.1"` when absent) and fills the pack-version keys (`rules_pack` and each loaded pack's pin) from the active bundle. Operator-supplied keys (`board`, `requirement`, `authored_by`) and any extra keys are also preserved, using placeholders only when none exists. The same map renders the prompt's list of sections to emit, so prompt and parser stay in sync; switching a section's owner is a one-line change to the map.
+Section ownership is declared in the pack's `rules_index.json` (`section_ownership`): each section is owned by the **parser** or the **LLM**. By default the parser owns the `# <TEST_ID>` line, the optional `## Title` and `## Description` sections, and `## Meta`; the LLM authors `## Equipment`, `## Steps`, and `## Expected`. The LLM emits only LLM-owned sections. **Parser-owned sections are reconstructed by the parser** (autocreated or preserved) — if the LLM emits one anyway it is **ignored and regenerated, with no error**. Reconstructing `## Meta` is field-level: the parser preserves `format_version` from the prior procedure (defaulting to `"2.0.1"` when absent) and fills the pack-version keys (`rules_pack` and each loaded pack's pin) from the active bundle. Operator-supplied keys (`board`, `requirement`, `authored_by`, `authored_date`) and any extra keys are also preserved. The same map renders the prompt's list of sections to emit, so prompt and parser stay in sync; switching a section's owner is a one-line change to the map.
 
 ## Header
 
@@ -51,7 +51,6 @@ Flat `key: value` list. One pair per line, separator is `: ` (colon + single spa
 
 ```
 format_version: 2.0.1
-board: <board-id>
 rules_pack: rules_packager_base@<version>
 ```
 
@@ -63,22 +62,22 @@ procedure's Meta with.
 
 A bundle may override this required-keys list via its `rules/section_ownership.json` side-car (object-shape `meta` entry with `required_keys`).
 
-`board:` is operator-only; the LLM rewriter leaves it unchanged.
-
 ### Optional keys
 
 ```
+board: <board-id>
 requirement: <bench-precondition-or-external-ref>
 authored_by: <string>
+authored_date: <string>
 ```
 
-`requirement:` is operator-only; the LLM rewriter leaves it unchanged.
+Without `board:`, the test is for every part number of its project. `board:` and `requirement:` are operator-only; the LLM rewriter leaves them unchanged.
 
 Additional bench-private keys (`serial_number:`, `lab_id:`, …) are accepted and preserved verbatim. There is no `revision` key: a `revision:` line in an older procedure is one of these extras.
 
 ### Canonical key order
 
-`format_version`, `board`, `rules_pack`, each pack's pin (in the bundle's order), `requirement`, `authored_by`, then any extras. Omit optional keys entirely when absent (do not emit empty values).
+`format_version`, `board`, `rules_pack`, each pack's pin (in the bundle's order), `requirement`, `authored_by`, then `authored_date` and any extras. Omit optional keys entirely when absent (do not emit empty values).
 
 ### Pack version pinning
 
@@ -102,7 +101,6 @@ Minimal (no pack's equipment, no requirement, no optional metadata):
 ```
 ## Meta
 format_version: 2.0.1
-board: BRD-MAIN-REV2
 rules_pack: rules_packager_base@<version>
 ```
 
@@ -120,7 +118,7 @@ A pack's equipment line may carry capabilities (per-channel ratings, a subtype);
 
 ### Bench-identification fields are forbidden
 
-Fields like `visa`, `port`, `baud`, `timeout`, `remote`, `manual_override`, `channel` (as a top-level equipment field), and similar bench-wiring metadata **never** appear on equipment lines. They live as inventory constants in the generated `test.py`. Emitting them will fail validation.
+Fields like `visa`, `port`, `baud`, `timeout`, `remote`, `channel` (as a top-level equipment field), and similar bench-wiring metadata **never** appear on equipment lines. They live as inventory constants in the generated `test.py`. Emitting them will fail validation.
 
 ## Steps
 
@@ -142,7 +140,7 @@ Every step follows: `<n>. <verb-clause>.`
 | `Operator:` | qualifier prefix for operator-mediated reads/judgments (this doc §Operator:) | yes (always) |
 | `{<ref>} =` | bind a fresh ref to a computed value (this doc §Ref-binding) | no |
 | `Timestamp` | capture the clock's seconds (this doc §Timestamp) | no |
-| `Call` | run a project function and bind its results (this doc §Call) | no |
+| `Call` | run a project function or phase and bind its results (this doc §Call) | no |
 | `<Verb> <EQUIP> ...` | a pack's step on the equipment `<EQUIP>` it declares: setpoints, readings bound to `{N}`, writes, queries. Its verbs, their forms and what each binds are in that pack's doc | no |
 
 The base set is closed for v2.0.2. A step starting with none of the base verbs goes to the pack owning the first declared equipment id the step names; that pack reads it or refuses it (`GRAM_UNKNOWN_METHOD`, as for a step naming no declared id).
@@ -178,7 +176,11 @@ Excluded: notes (`> ...`), macro directives, empty lines.
 ## Connect — manual wiring
 
 ```
+<!-- generated: lines connect
+{text}: <free-text>
+-->
 <n>. Connect <free-text>.
+<!-- end -->
 ```
 
 - `Connect ` (verb + single space) is the literal prefix.
@@ -197,8 +199,9 @@ Excluded: notes (`> ...`), macro directives, empty lines.
 | Probe → glued TP (underscore) | `<DEVICE> <CHAN> to TP_<NAME>` | `Connect <EQUIP> CH2 to TP_EN_SR` |
 | Probe → glued TP (digit) | `<DEVICE> <CHAN> to TP<N>` | `Connect DMM1 + to TP9` |
 | Device → device (non-probe) | `<DEVICE> <RESOURCE> to <free-text>` | `Connect <EQUIP> <RESOURCE> to fixture relay K3 control input` |
-| Accessory parenthetical | `... (with <accessory>)` | `Connect <EQUIP> CH1 to TP VOUT_5V (with 10:1 probe)` |
-| Via clause | `... (via <jack>)` | `Connect DMM1 - to P5 (via 6.3mm jack)` |
+| Accessory | `... with <accessory>` | `Connect <EQUIP> CH1 to TP VOUT_5V with 10:1 probe` |
+| Via clause | `... via <jack>` | `Connect DMM1 - to P5 via 6.3mm jack` |
+| Name of the place | `... (<name>)` | `Connect DMM1 + to P15 pin 29 (+HIGH_28V)` |
 
 ### Compound wiring
 
@@ -206,7 +209,7 @@ For inherent +/- pairs (DMM probes, a channel's + and - terminals), one
 step with comma-separated leads is canonical:
 
 ```
-Connect DMM1 + to TP VOUT, - to TP GND.
+Connect DMM1 + to TP VOUT, - to GND.
 Connect <EQUIP> CH1 + to P4, - to P2.
 ```
 
@@ -231,7 +234,8 @@ A signal label is a **probe destination** whenever a measurement probe (a DMM le
 3. **A declared equipment id?** (`DMM1`, `BENCH_2`) → DO NOT prefix; if the destination really seems to be an equipment id used as a probe target, **raise an `open_questions[]` entry** rather than guess.
 4. **A channel token inside an instrument?** (`CH1` after an equipment id: `<EQUIP> CH3`) → DO NOT prefix. Instrument-side identifier.
 5. **Reference designator?** Letter(s) + digits — `C114`, `R12`, `U3`, `F1`, `P3`, `IC22`, etc. — optionally with a `.<n>` sub-index (`R356.1`) and/or ` pin <m>` → DO NOT prefix. PCB-physical reference, preserve verbatim.
-6. **Otherwise (unfamiliar signal name, board net, node label)** → **PREFIX with `TP `**.
+6. **A ground net as a probe's reference?** (`GND`, `AGND`, `PGND`, `0V` after `reference to` or `- to`) → DO NOT prefix: write the net as it is (`Connect <EQUIP> CH1 reference to GND.`). A ground is everywhere on the board, so there is no test-point picture to show.
+7. **Otherwise (unfamiliar signal name, board net, node label)** → **PREFIX with `TP `**.
 
 When in doubt, prefer prefixing — false positives produce harmless extra media entries; false negatives leave the operator without a board image.
 
@@ -257,7 +261,7 @@ When in doubt, prefer prefixing — false positives produce harmless extra media
 
 **Annotations in parentheses after a pack's resource** (`<RESOURCE> (<SIGNAL>)`) say WHICH signal: keep them where that pack's grammar takes one (its doc says so); never strip them silently.
 
-**Parentheticals on `Connect` steps are always preserved verbatim in the free-text tail.** They serve two purposes: (a) accessories — `(with 10:1 probe)`, `(via 6.3mm jack)` — describe wiring hardware; (b) signal/ground labels — `(GND_PWR)`, `(+HIGH_28V)`, `(GND_SIG)` — name the net at the connection point. Both are operator content. **Never strip them** even when collapsing "pin A or pin B (LABEL)" to canonical `pin A/B`: keep the `(LABEL)` after the slash form.
+**Parentheticals on `Connect` steps are always preserved verbatim in the free-text tail.** Right after a place on the board they name it — `(GND_PWR)`, `(+HIGH_28V)`, `(fan supply)` — and that name is in the title of the place's picture. **Never strip them** even when collapsing "pin A or pin B (LABEL)" to canonical `pin A/B`: keep the `(LABEL)` after the slash form. Wiring hardware goes without parentheses: `with 10:1 probe`, `via 6.3mm jack`.
 
 **Probe-points are mandatory in wiring** — `Connect <EQUIP> <CH> to <TP/component>` with no destination is invalid. The destination carries the physical-location contract.
 
@@ -288,10 +292,14 @@ Two structured patterns and one universal fallback:
 ## Wait — time.sleep
 
 ```
+<!-- generated: lines wait
+{duration_unit}: <unit>
+-->
 <n>. Wait <duration> <unit>.
+<!-- end -->
 ```
 
-- `<duration>` is a number, written as every step value is (`2.5`, never `2,5`), or a `${...}`, read as every setpoint is (`Wait ${T} ms`); any other form (`1,5`, `2 min`) is `WAIT_UNIT`.
+- `<duration>` is a number, written as every step value is (`2.5`, never `2,5`), or a `${...}`, read as every setpoint is (`Wait ${T} ms`); any other form (`1,5`, `2 min`) is `STEP_VALUE`.
 - `<unit>` is `s`, `ms`, `us`, `µs` or `ns`.
 - This is the **only** form starting with `Wait`: waiting on an instrument (a captured frame, a settled reading) is that pack's own verb, in its doc.
 
@@ -331,10 +339,12 @@ A PT100 temperature from an RTD converter's code, in one step:
 ## Timestamp — capture the clock's seconds
 
 ```
+<!-- generated: lines timestamp -->
 <n>. Timestamp as {<ref>}.
+<!-- end -->
 ```
 
-- Binds `{<ref>}` to the clock's seconds when the step runs (`time.time()`, a float, unit `s`): the difference of two is the time between them.
+- Binds `{<ref>}` to the clock's seconds when the step runs (`time.time()`, a float, unit `s`): the difference of two is the time between them. The run shows the reading as the local time it was taken, to the millisecond (`11:02:15.412`); the record keeps the seconds.
 - `<ref>` must not be bound elsewhere.
 
 Example — verify a charge phase fits a time budget:
@@ -353,24 +363,24 @@ Example — verify a charge phase fits a time budget:
 {3} <= 180 s
 ```
 
-## Call — run a project function
+## Call — run a project function or phase
 
 ```
 <n>. Call <module>.<function>(<arg>, ...)[ (timeout = <t> <unit>)][ as <out>, ...].
 ```
 
-- `Call analysis.rise_time({1..200}, 10 %, 90 %) as {201} us.` runs `rise_time` from `functions/analysis.py`; `a.b.f` is in `functions/a/b.py`.
-- It gets and returns values; it never drives an instrument.
+- `Call analysis.rise_time({1..200}, 10 %, 90 %) as {201} us.` runs `rise_time` from `functions/analysis.py`; `a.b.f` is in `functions/a/b.py` (or `functions/a/b/__init__.py`).
+- A parameter annotated with a pack's plug class (`supply: <PlugClass>`) receives the open driver, not the plug. Pass a matching `## Equipment` instrument by keyword: `Call tools.sweep(supply=SUPPLY_1, vmax=5 V) as {1}.` A phase receives plugs in its slots (below).
 - No name part starts with `_` or is a Python keyword.
 - Arguments: `{1}`, `{1..200}` (a list), `5`, `0x1F`, `50 mV`, `${n}`, `"fast"`, `TRUE`; keywords last: `limit=50 mV`.
 - Only the unit table's units; for `dB` or `ppm` write none: `as {Thd}`, `{Thd} < -40`.
 - `${n}` in a text is replaced: `"J${n}"`.
 - No arithmetic in an argument; use a Bind first.
-- Spacing is fixed; fixing it is spelling, not content, so do it even if the operator writes otherwise: `f(2, 5)`, `limit=50 mV`, `50 mV`, `(timeout = 5 s)`, `as {30} us`; else `CALL_FORM`.
+- Spacing is fixed; fixing it is spelling, not content, so do it even if the operator writes otherwise: `f(2, 5)`, `50 mV`, `(timeout = 5 s)`, `as {30} us`; else `CALL_FORM`. Spaces around a keyword's `=` are free (`limit = 50 mV` is `limit=50 mV`); write none.
 - `as {30} us`: the function returns µs.
 - Several outputs take a tuple, in order; `{H[1..10]}` takes a list of 10.
 - An output range's bounds may be computed: `as {BASE..BASE+9}`.
-- `(timeout = 5 s)` after `)` limits the call (default 60 s); `timeout=5 s` inside is the function's argument.
+- Value-only functions run in a worker; `(timeout = 5 s)` after `)` limits the call (default 60 s). A function with a driver runs in the test process, without isolation or a Call timeout. In Manual, its driver must implement manual mode. `timeout=5 s` inside is a function argument.
 - Write a `Call` only where the operator names the function; else `Operator:`.
 
 Example — ripple of a sweep, and a pass flag:
@@ -387,10 +397,23 @@ Example — ripple of a sweep, and a pass flag:
 {203} = 1
 ```
 
+### Phases
+
+A phase is a `def` of `functions/` carrying `@htf.PhaseOptions(name=...)`, written as an OpenHTF phase; every bundle ships OpenHTF.
+
+```
+5. Call power.power_up(supply=SUPPLY_1, load=LOAD_1, vset=5 V) as Vin={5} V, Iin={6} A.
+```
+
+- A slot (a keyword of its `@htf.plug(supply=...)`) takes an instrument declared in `## Equipment`, by keyword only, of a type its plug drives (a `Manual` slot: any); its other parameters take values, by keyword (a parameter before `/` can't be given: a phase's values are by name; a `**kwargs` one takes any name). The operator's slot (`UserInput`) is never written. A plug is known by its module and class, however imported (`UserInput as UI` is the operator's).
+- `as Vin={5} V` binds the phase's reading `Vin` to `{5}`, in the unit it measures. A reading whose name is no Python name is quoted, as a text: `as "rise time"={7} ns`. A phase's outputs are named, a function's by position, never both in one `Call`.
+- A reading the `Call` does not bind is still recorded, as a reading of its step, under `<phase>.<reading> @ step N` (the phase as the `Call` names it, then its step and, in a loop, its turn: `power_up.Iin @ step 5`, `power_up.Iin @ step 5 (i=1)`; a turn whose values the step met before also its count, `power_up.Iin @ step 5 (i=1, #2)` for `@FOR i IN [1, 1]`), so the same phase called twice never shares one. A phase whose names take its values (`@htf.PhaseOptions(name="Read {ch}")`, `Measurement("V_{ch}")`) is named with the `Call`'s values: `read.V_2 @ step 5` for `ch=2`. No `## Expected` line names it: bind it to check it in the text — by the name a run gives it or as the phase writes it, alike (`as V_2={5}` or `as "V_{ch}"={5}` for `ch=2`); a value known only when the step runs (a loop variable, a ref) leaves its `{ch}` as written, so only `"V_{ch}"` binds it there. A name that cannot be formatted (`Ripple at 50% load`) is kept as it is. In a run's record and its checks, a loop turn's text value is quoted (`Step 5 (ch="A")`), and a phase step whose turn came before is named with its count (`Step 5 (i=1, #2)`), as its limits are.
+- Bind each reading the phase checks. Its limit tests it: no `## Expected` line is needed; one written tests it too and says the phase's own limits, in its unit as the unit table writes it (`units.MILLIVOLT` is `mV`, `units.OHM` `Ω`, `units.DEGREE_CELSIUS` `degC`; a percentage's numbers bare): `{5} in [4.75, 5.25] V`; an `.equals("OK")` check is `{8} = "OK"`, `.equals(True)` `{9} = TRUE`.
+
 ## Numeric and unit syntax
 
 - Integers: bare digits (`5`, `100`); in an `## Expected` line an integer is exact at any size (`18446744073709551615`) and comes back as written.
-- Numbers, in `## Expected` lines, Binds, conditions and macro values: digits 0-9 (any other digit where a number is read is `GRAM_DIGIT`; a text, a `# comment` and an `Operator:` step's words take any) with a fraction (`5.` is the integer 5; a final `.` ending a line is its period). Texts in `## Expected` lines, conditions and macro values: double-quoted, escapes `\"` and `\\` (a lone backslash is a finding); a step's quoted text (a judge's target, a sent payload) is kept as written.
+- Numbers, in `## Expected` lines, Binds, conditions and macro values: digits 0-9 (any other digit where a number is read is `GRAM_DIGIT`; a text, a `> note` and an `Operator:` step's words take any) with a fraction (`5.` is the integer 5; a final `.` ending a line is its period). Texts in `## Expected` lines, conditions and macro values: double-quoted, escapes `\"` and `\\` (a lone backslash is a finding); a step's quoted text (a judge's target, a sent payload) is kept as written.
 - A step's value (a pack step's setpoint or timeout, a `Wait` duration) is checked for its form only — what an instrument takes is its driver's to say: a number and its unit, a space between or none (`5 mV`, `5mV`, `0x10 V`), or a `${...}` and the unit.
 - Procedure text writes a number one way: digits with `.` decimals or hex, a prefix only with its unit (`5 mV`, `5 kV`); `5,5 V`, `5 k` or `.5 V` is a finding in a step.
 - Hex, in `## Expected` lines, Binds, `@IF` / `@WHILE` conditions, macro values and setpoints: `0x` + hex digits (`0x1A00`, `0x1a00`), kept as written; a sign before it, or before any number, is its sign everywhere (`-0x10` is -16, `+0x10` 16, `+5` 5): a `-` is written back, a `+` is not (`{2} = +{1}.` is `{2} = {1}.`), a cell's and a list item's kept as written; the digits run to the first non-hex character, so a unit follows a space (`0x10 A`).
@@ -429,7 +452,11 @@ When the body is identical for all entries (same op, same channel), the paired f
 - No space before `[` or in `[*]`.
 - A name is plain or indexed, never both (`REF_NAME_SHAPE`).
 - `{Vrail[3..7]}` is items 3 to 7, wherever a range goes.
-- `{Vrail[*]}` is every item bound so far; it never binds or takes a screenshot.
+- `{Vrail[*]}` reads every item bound so far. Only a pack's numeric list output binds `[*]`:
+  `<Verb> <EQUIP> ... as {Wave[*]}.` replaces `Wave` with the returned values as
+  `{Wave[1]}` through `{Wave[N]}` and keeps all points in a CSV attachment. An index that the
+  capture did not fill reports the list's length. A skipped manual capture leaves no values or checks done.
+  A `[*]` never names a screenshot.
 - Otherwise a name behaves like a number.
 - An operator's name becomes the ref: "measure Vout" → `as {Vout}`; else number new readings.
 
@@ -456,7 +483,8 @@ A line beginning with `> ` (greater-than, single space) is a note. Notes:
 
 - Are allowed only inside `## Steps` and `## Expected`.
 - Have no step number; do not affect the numbering of surrounding steps.
-- Are operator hints that survive round-trip (unlike a `# ...` comment ending an `## Expected` line, which is dropped).
+- Are operator hints that survive round-trip: kept in `procedure.json` and shown to the operator.
+- Are the only comments. A `# ...` comment in `## Expected` (a whole line, or ending a criterion) is the warning `EXP_HASH_COMMENT` (*write it as a note: `> …`*): the criterion before it still counts, the comment is dropped; in a Bind or a condition a `#` is no comment at all.
 
 Use notes to record context, rationale, or operator instructions that don't fit a step verb.
 
@@ -486,6 +514,7 @@ The `@IF` branch runs 46 then 47; the `@ELSE` branch runs 48. After `@ENDIF`, bo
 Each line: `<expr> <comparator> <expr>`; a unit follows a number (`{1} <= {2} * 2 + 800 mV`), never a group.
 
 `<expr>`: `{N}` | numeric literal (decimal or `0x` hex) | `TRUE` / `FALSE` (upper case; 1 and 0). A ref range `{A..B}` and an aggregate `mean({A..B})` / `min` / `max` / `sum` / `count` / `rms` (root mean square) are criteria of their own (`{1..16} < 5 V`, `mean({1..3}) - {4} < 1`), never terms.
+A range (`{10..13}`, `{Vrail[1..4]}`) means the readings in it the run reached, wherever it is written — an aggregate or a `monotonic` in `## Expected`, a ref range line (`{10..13} < 5 V`), a Bind (`{20} = max({10..13})`), an `@IF` / `@WHILE` condition (one in `## Expected` too), a `Call` argument: one off the run's path — its loop left by `@BREAK`, its branch not taken — is left out, so `max({10..13})` after a loop that stopped at `{12}` is the max of `{10..12}`, `count` counts those taken and the range line judges `{10}` to `{12}` (no row for `{13}`). A reading still owed on the path is never left out: a run stopped or failed mid-range (or a guided run not finished) leaves the check not measured, an `@IF` over it not decided. Each reading is judged on its own: one the run went past before it ended (its loop left by `@BREAK`, then a later `@ABORT`) stays left out. The run has gone past a reading once it has finished the `@FOR`, `@DO` or `@IF` block holding the step that writes it — for a block inside a loop, once it has finished the outermost loop. A run that ends before that still owes the reading: one that ends in a later turn of an outer loop, or inside the `@IF` itself still owes the readings of its branches not taken. Two cases stay on the safe side, the check not measured where it could have been: a reading two steps write is gone past only after the later one; in a procedure with a step whose reading number the run works out (`{20 + k}` in a `@DO`, or in a `@FOR` over values the run gives), a run that ends before it has finished the last loop holding such a step still owes every reading it has not taken — one an earlier `@DO` left by `@BREAK` never took too — as the run alone says which readings that step writes. A loop whose steps take only fixed readings (`{30}`) adds no such case. With none left, the range is not measured (SKIP; `count` too), as a lone reading never taken.
 Terms may be joined with `+ - * /` (any combination of refs / literals) and, on integers, `& | << >>`, parenthesised when mixed with another operator (`({1} >> 8) & 0x1F`); `abs(<expr>)` is a term.
 
 `<comparator>`:
@@ -532,8 +561,10 @@ abs({1} - {2}) <= 0.1 V
 {1} operator decides "OK"
 {100..132} monotonic increasing
 mean({100..132}) <= 30 degC
-{1..16} < 5 V        # sweep — expands to one criterion per ref
+{1..16} < 5 V
 ```
+
+The last line is a sweep: one criterion per ref.
 
 ### Rules
 
@@ -543,8 +574,10 @@ mean({100..132}) <= 30 degC
 - **A tolerance's nominal is a number or one `${...}`** (`${K * 2}`): no arithmetic outside the braces.
 - **Bit operations (`& | << >>`) take integers**: no unit inside them, a constant shift by 0 to 512, no unit in their criterion; a side known now — numbers alone (`8 / 2`, `4.0`), a `${name}`, a Bind of no reading — counts when exactly whole, else `EXP_BITS_ON_DECIMAL`, as on a decimal reading (`Operator: read`, a pack's measured reading, `Timestamp`).
 - **A number added to a reading carries its unit** when its criterion has one (`{1} + 500 mV < 3 V`; each of `or` / `and` on its own), as does one added to a number with a unit (`2 mV + 1 mV`); a factor holding no reading (`* 2`, `/ 256`, `* abs(-5)`) takes no unit.
+- **A comment is a `> note` line of its own**: a `#` comment (a whole line, or ending a criterion) is the warning `EXP_HASH_COMMENT`; the criterion before it still counts.
 - **Bounds low first**: `[5, 1]`, `]5, 5]` or `{5..1}` is `EXP_RANGE_INVERTED`.
 - **A number criterion or condition on a text** (a device reply, a text `@LET` or cell, a copy of one) is `EXP_NUMBER_ON_TEXT`.
+- **`{N} operator decides "..."` judges a reading a judge step binds** (`Operator: judge ... as {N}.`, or a pack op declared `judge`): when no step that can bind `{N}` is a judge (a read, a typed answer, a `Call` output, a copy Bind of a judged reading) it is `EXP_DECISION_WITHOUT_JUDGE`, as only a judge step records the operator's decision.
 - **Text criteria (`contains`, `matches`, `= "..."`, `one of ["..."]`) only on text readings**; a typed `Operator:` answer is its text, unless a criterion, a condition or an aggregate reads it as a number; on a number (`Operator: read`, a pack's measured reading or bus read, a calculating `Bind`, a `Call` output with a unit, `Timestamp`) they are `EXP_TEXT_ON_NUMBER`: compare with `=`, `one of` or `in`.
 - **Refs**: `{1}`, ranges `{1..16}`, arithmetic `{EN_BASE + i}`, names `{Vout}`, `{Vrail[3..7]}`, `{Vrail[*]}`. `{0}` is valid. A range with a variable bound (`{i..i+1}`) goes only in an aggregate or a `Call` argument.
 - **`## Expected` may be empty** — heading still required.
@@ -552,9 +585,9 @@ mean({100..132}) <= 30 degC
 
 ## Macros
 
-Macros are a compile-time layer for parametric repetition and lookup tables (`@IF` / `@WHILE` decide at run time). All macro inputs (`@LET` constants, loop indices, `@TABLE` rows, `COUNT(table)`) are resolvable at parse time. Runtime measurements, operator input, and external state are forbidden as macro inputs.
+Macros provide parse-time repetition and lookup tables. `@IF` / `@WHILE` conditions and `@FOR` ranges that read a measurement are evaluated at run time; other macro inputs are resolved at parse time.
 
-Directive lines start at column 0 with `@` (no leading whitespace), use uppercase directive names, have no terminating `.`, and appear inside `## Steps` and `## Expected`. The same macro grammar applies to both sections: `@FOR i, row IN <table>` works identically in `## Expected` to generate one criterion per row.
+Directive lines start at column 0 with `@` (no leading whitespace), use uppercase directive names, have no terminating `.`, and appear inside `## Steps` and `## Expected`. Static `@FOR` forms work in both sections: `@FOR i, row IN <table>` generates one criterion per row in `## Expected`.
 
 ### Directive set
 
@@ -646,6 +679,7 @@ Iterable forms:
 ```
 
 - **Integer range** `A..B` (inclusive both ends; default step = 1); a bound, as a float range's bounds and `STEP`, is a number, a `@LET` / `@ALLOC` name or a `${...}` (`1..N`, `0..${N - 1}`, `0.0..${V} STEP S`) the engine reads, an integer range's exactly whole.
+- **Run-time integer range** (one variable, in Steps only): either bound may read earlier measurements, e.g. `1..count({Wave[*]})`, `1..{N}`, or `2..({N} + 1)`. Bounds are evaluated once on entry, must give whole numbers, and count up through the end inclusive. An end below the start gives no turns. A count of a capture with no reading is not measured, so `1..count({Wave[*]})` then stops the run in error instead of giving no turns. Use `{Wave[j]}` to read sample `j` inside `@FOR j`.
 - **Float range** `A.A..B.B STEP S.S` — `STEP` is mandatory and non-zero. Positive step counts up (`start <= stop`); negative step counts down (`start >= stop`). A sign/direction mismatch is rejected.
 - **Multi-var** `i, x IN <table|range|list>` — `i` is the 0-based index, `x` is the row/value. Use `i` for refs, `x` for the value. Table: `@FOR i, row IN en_map` → `${row.vin}`. Range: `@FOR i, v IN 16.0..13.0 STEP -0.2` → a step value `${v} V` with `as {BASE + i}`.
 - **Bracketed list** for non-sequential values.
@@ -743,6 +777,7 @@ Stops procedure execution immediately and jumps to `## Expected` evaluation and 
 
 - Body always runs once before the predicate is evaluated.
 - `@WHILE <condition>` is the **continuation** predicate, tested on the turn just done: loop continues while true, exits when false. Opposite sense from `@IF <cond> @BREAK`.
+- `@ENDDO` comes right after `@WHILE`: a step, a directive or a second `@WHILE` between them is an error (`MAC_DO_AFTER_WHILE`, `MAC_DO_DUPLICATE_WHILE`), so the body's steps all go above the `@WHILE`; a `> note` there is accepted.
 - `<var>` is the iteration index (0-based), exposed as `${var}` in the body.
 - The predicate must eventually become false; an always-true predicate produces an infinite loop. Safety bound is the author's responsibility.
 - `@BREAK` inside the body exits the `@DO`.
@@ -766,6 +801,8 @@ Example — poll until a voltage threshold:
 - A reading's number names its variables bare (`{BASE + i}`).
 
 **`${...}` may appear in:** test-point names (`TP T${n}`), resource ids, wholly or in part (`${row.pin}`, `P${i}`), any numeric value position (any pack's step values, `Wait` durations, timeouts), strings, free text, and condition operands. A ref names its variable bare: `{n}`, never `{${n}}` (`REF_FORM`).
+
+**In a pack's step, any value may be a `${...}`** (the instrument, a channel with its prefix, a choice, a pin name, a number, a unit: `@FOR dev IN [<EQUIP>1, <EQUIP>2]` / `<Verb> ${dev} ...`, `<EQUIP>${i}`, `CH${ch}`, `... = 5 ${u}`): the value it gives in each turn is checked as if typed there, an instrument a declared one, its line read by the pack serving that turn's instrument, inside an `@IF` too, the first one refused a `STEP_VALUE` (`` `${pin}` gives `Z9`: `Z9` is not valid here (pin) ``). Outside the numeric values above, the value must be known when the test procedure is written: a `@DO`'s own variable is refused there (the `@FOR` around it is known).
 
 Example — substitution in a numeric value position (every numeric position across every pack's grammar accepts a `${...}`):
 
@@ -867,6 +904,7 @@ Bind the ref in every branch (including `@ELSE`) when you want the criterion to 
 
 A reference procedure exercising every **universal** v2.0.2 macro/syntax feature (`@FOR`/`@TABLE`/`@ALLOC`/`@LET`/`@IF`/`@ELIF`/`@ELSE`/`@ABORT`, `${var}`, `${row.<key>}`, range refs `{a..b}`, arithmetic refs `{BASE + i}`, condition operators, comment lines, `Operator:` mediated reads/judges, `Wait`). No pack's verb is used here — each pack's doc carries worked examples showing how the universal grammar composes with that pack's verbs.
 
+<!-- generated: test universal_smoke -->
 ```
 # DEMO_UNIVERSAL_001
 End-to-end smoke test exercising every universal v2.0.2 syntax feature. Pack-specific worked examples ship in each pack's rule doc.
@@ -881,7 +919,7 @@ requirement: REQ-DEMO-001 — universal grammar parses cleanly.
 DMM_GENERIC : dmm
 
 ## Steps
-1. Operator: connect DMM_GENERIC + to TP VOUT_5V and - to TP GND.
+1. Operator: connect DMM_GENERIC + to TP VOUT_5V and - to GND.
 > Bench precondition: ambient room temperature 22 +/- 2 degC, fixture in place.
 2. Operator: confirm fixture is in place.
 3. Wait 500 ms.
@@ -927,6 +965,7 @@ mean({TEMP_BASE..TEMP_BASE+3}) - {11} <= 30.0 degC
 max({TEMP_BASE..TEMP_BASE+3}) <= 80.0 degC
 {100..102} = 5.0 V +/- 5 %
 ```
+<!-- end -->
 
 ## Appendix: bounded polling — operator-source vs canonical
 
@@ -959,6 +998,7 @@ Charge C1 from the bench supply and check VCAP rises above 4.5 V within 30 s.
 
 ### Canonical rewrite
 
+<!-- generated: test cap_charge_time -->
 ```
 # CAP_CHARGE_TIME_001
 Charge C1 and verify VCAP rises above 4.5 V within 30 s.
@@ -974,7 +1014,7 @@ DMM_GENERIC : dmm
 
 ## Steps
 1. Connect DMM_GENERIC + to TP VCAP.
-2. Connect DMM_GENERIC - to TP GND.
+2. Connect DMM_GENERIC - to GND.
 3. Operator: set the bench supply to 5 V / 1 A with its output OFF, wired to TP VCAP.
 4. Operator: discharge C1 by shorting TP VCAP to TP GND through R_BLEED then remove the short.
 5. Timestamp as {1}.
@@ -992,6 +1032,7 @@ DMM_GENERIC : dmm
 {2} >= 4.5 V
 {4} <= 30.0 s
 ```
+<!-- end -->
 
 ### Transforms applied
 
@@ -1010,6 +1051,7 @@ DMM_GENERIC : dmm
 
 A short procedure demonstrating verbatim preservation of: leading-`+` probe points, dual-pin alternates, ground-rail labels, via clauses, sub-designators with `.`, and operator-written units (`mV`, `ms`). No pack drives the supply or the load here, so their wiring is free text and their settings are `Operator:` steps; each pack's doc shows the same care with its own steps (a probe channel's reference-ground wiring, for one).
 
+<!-- generated: test rail_28v_ov -->
 ```
 # RAIL_28V_OV_001
 Verify the +28 V rail and its 5 V regulator at nominal load. Check overvoltage trip above 30 V.
@@ -1024,15 +1066,15 @@ DMM_GENERIC : dmm
 
 ## Steps
 1. Connect the bench supply + to P4, - to P2.
-2. Connect the electronic load + to P15 pin 29/30, - to P15 pin 27 (via 6.3mm jack).
+2. Connect the electronic load + to P15 pin 29/30, - to P15 pin 27 via 6.3mm jack.
 3. Connect DMM_GENERIC + to TP +HIGH_28V, - to P3 pin 20 (GND_PWR).
 4. Operator: set the electronic load to 1 A and switch it on.
 5. Operator: set the bench supply to 28.0 V / 5 A and switch it on.
 6. Wait 100 ms.
 7. Operator: read DC voltage on TP +HIGH_28V with DMM_GENERIC as {1}.
-8. Connect DMM_GENERIC + to U46.1 pin 5, - to TP GND.
+8. Connect DMM_GENERIC + to U46.1 pin 5, - to GND.
 9. Operator: read DC voltage on U46.1 pin 5 with DMM_GENERIC as {2}.
-10. Connect DMM_GENERIC + to TP +VCC_5V0, - to TP GND.
+10. Connect DMM_GENERIC + to TP +VCC_5V0, - to GND.
 11. Operator: read AC voltage on TP +VCC_5V0 with DMM_GENERIC as {3}.
 12. Operator: set the bench supply to 32.0 V.
 13. Wait 100 ms.
@@ -1044,13 +1086,14 @@ DMM_GENERIC : dmm
 {3} < 50 mV
 {4} operator decides "TRIPPED"
 ```
+<!-- end -->
 
 Pattern coverage in this example:
 
 | Failure mode the example fixes | Hit by |
 |---|---|
 | Dual-pin alternate `pin 29/30` | step 2 |
-| Via clause `(via 6.3mm jack)` | step 2 |
+| Via clause `via 6.3mm jack` | step 2 |
 | Probe-point with leading `+` (`+HIGH_28V`, `+VCC_5V0`) | steps 3, 7, 10, 11, 14 |
 | Ground-rail label kept after the pin `(GND_PWR)` | step 3 |
 | Component sub-designator with `.` (`U46.1`) | steps 8, 9 |

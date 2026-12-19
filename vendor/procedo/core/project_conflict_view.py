@@ -5,9 +5,10 @@
 Conflicts are ASKED per unit (``project_sync_plan.unit_of``): every file under ``tests/<id>/`` is
 one row, the project's ``bundle/`` is one row, answered together; a file elsewhere is a row of its
 own. A unit changed on both sides holds every file that changed on either side, so a file changed
-on one side only reads ``edited / unchanged``. Each side says when it last changed and,
-for a test, its version as that side's files are against its releases (``v4``, ``Draft (from v4)``,
-``Draft``: :mod:`conflict_versions`); a side that deleted it says so.
+on one side only reads ``edited / unchanged``. Each side says when it last changed (a time not
+known, as the bundle's, is left out) and, for a test, its version as that side's files are
+against its releases (``v4``, ``Draft (from v4)``, ``Draft``: :mod:`conflict_versions`); a side
+that deleted it says so.
 """
 
 from __future__ import annotations
@@ -87,12 +88,12 @@ def _side(stamps: list[Stamp | None], version: str | None, *, file: bool, now: f
     if not present:
         return "deleted"
     newest = max(present, key=lambda s: s.mtime)
-    label = when(newest.mtime, now)
+    told = [when(newest.mtime, now)] if newest.mtime else []
     if version:
-        return f"{label} · {version}"
-    if file:
-        return f"{label} · {_size(newest.size)}"
-    return label
+        told.append(version)
+    elif file:
+        told.append(_size(newest.size))
+    return " · ".join(told)
 
 
 def items(
@@ -115,19 +116,22 @@ def items(
         groups.items(), key=lambda kv: (not kv[0].startswith("tests/"), kv[0])
     ):
         is_test = key.startswith("tests/") and key != members[0].path
-        is_bundle = key == "bundle" and key != members[0].path
+        is_bundle = key == "bundle"
         test = key.split("/", 1)[1] if is_test else ""
         happened = ", ".join(
             dict.fromkeys(HAPPENED.get(c.kind, c.kind.replace("/", " / ")) for c in members)
         )
         count = len(members)
         files = f"{count} file{'' if count == 1 else 's'}"
+        whole = is_bundle and members[0].path == key  # a web server or a database: one answer
         rows.append(
             Item(
                 title=name_of(test) if is_test else "Bundle" if is_bundle else key,
                 detail=(
                     f"{files} of the test"
                     if is_test
+                    else "the project's bundle"
+                    if whole
                     else f"{files} of the project's bundle"
                     if is_bundle
                     else "a file outside tests"

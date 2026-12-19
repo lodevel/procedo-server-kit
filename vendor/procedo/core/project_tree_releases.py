@@ -64,7 +64,6 @@ def _record(data: dict, test_id: str, documents: bool) -> ReleaseRecord:
         released_by=str(data.get("released_by", "")),
         pc=str(data.get("pc", "")),
         machine_id=str(data.get("machine_id", "")),
-        numbered_before_releases=bool(data.get("numbered_before_releases", False)),
     )
 
 
@@ -118,8 +117,6 @@ def file_bytes(record: ReleaseRecord) -> bytes:
             for name in sorted(record.documents or {})
         },
     }
-    if record.numbered_before_releases:
-        data["numbered_before_releases"] = True
     return test_release.record_bytes(data)
 
 

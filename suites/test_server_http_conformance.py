@@ -198,7 +198,7 @@ def test_a_valid_login_without_the_right_is_403_never_401(server, tmp_path):
     project = server_target.fresh_id()
     bench = server_target.token("bench")
     session = ApiSession(
-        server_target.endpoint(server.base_url), lambda _identity: ("bench", bench)
+        server_target.endpoint(server.base_url), server_target.lookup("bench", bench)
     )
     try:
         config = json.dumps({"project_id": project}).encode()
@@ -243,7 +243,7 @@ def test_one_connection_serves_five_requests_in_a_row(server):
 def test_the_apps_discovery_takes_the_base_with_or_without_its_trailing_slash(served, slash):
     base = served.rstrip("/") + ("/" if slash else "")
     bench = server_target.token("bench")
-    session = ApiSession(server_target.endpoint(base), lambda _identity: ("bench", bench))
+    session = ApiSession(server_target.endpoint(base), server_target.lookup("bench", bench))
     try:
         session.ready()
         assert "bench" in session.roles()
@@ -269,7 +269,7 @@ def test_a_project_written_through_one_form_of_the_base_reads_back_through_the_o
     name = f"Ripple bench {server_target.fresh_suffix()}"
     sources = []
     for base, folder in ((bare, "without"), (bare + "/", "with")):
-        session = ApiSession(server_target.endpoint(base), lambda _identity: ("bench", bench))
+        session = ApiSession(server_target.endpoint(base), server_target.lookup("bench", bench))
         sources.append((session, ApiProjectSource(session, tmp_path / folder)))
     try:
         (_, writer), (_, reader) = sources

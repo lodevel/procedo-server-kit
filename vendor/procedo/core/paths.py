@@ -3,16 +3,21 @@
 ``walk_up_for`` finds an in-tree submodule from discovery code (``bundle_generator``
 finding the rules_packager submodule + its script).
 ``is_link`` is the one link check (``links_under`` / ``folder_link_under`` the one walk for
-links in a tree) and ``rmtree`` the one tree delete, both valid on every
+links in a tree), ``copy_tree`` the one folder copy that proves its links, and ``rmtree`` the
+one tree delete, both valid on every
 supported Python (3.10+); ``swap_into_place`` the one folder replace; ``sha256_file``
 the one file hash; ``exists_quiet`` / ``is_file_quiet`` / ``is_dir_quiet`` the display/open
-checks a Qt slot makes on a path that can live on a share, ``unreachable`` the guard of a write;
+checks a Qt slot makes on a path that can live on a share, ``unreachable`` the guard of a write,
+``folder_stamp`` the one listing a folder watch compares (``tree_stamp``: a folder's and all
+below it);
 ``inside`` the one path-under-a-folder test by spelling; ``universal`` / ``place_key`` / ``same_place``
 / ``inside_place`` the one mapped-drive-to-share spelling (``warm_universal_in_background`` asks every
 letter at start, off the GUI thread), the one key of a place, the one compare
 of two recorded spellings and the one path-under-a-folder test across them;
-``is_windows_reserved`` the one Windows device-name test (two levels) and ``is_safe_name``
-the one portable file-name test; ``long_form`` / ``long_text`` / ``short_text`` the one Windows
+``is_windows_reserved`` the one Windows device-name test (two levels), ``is_safe_name``
+the one portable file-name test and ``windows_name_problem`` the one refusal of a test's name
+Windows cannot hold; ``file_name_part`` the one cleaning of a name the app builds into a file
+name it offers (no blank); ``long_form`` / ``long_text`` / ``short_text`` the one Windows
 long-path spelling (``\\\\?\\``) and its inverse.
 """
 
@@ -27,12 +32,13 @@ import shutil
 import stat
 import sys
 import tempfile
-import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+from . import workers
 
 logger = logging.getLogger(__name__)
 
@@ -57,10 +63,11 @@ WINDOWS_RESERVED_NAMES_STRICT = (
 
 
 def is_windows_reserved(name: str, *, strict: bool = False) -> bool:
-    """*name* is a Windows device name: its part before the first dot, in any case, is
-    in :data:`WINDOWS_RESERVED_NAMES` (``strict``: :data:`WINDOWS_RESERVED_NAMES_STRICT`)."""
+    """*name* is a Windows device name: its part before the first dot, in any case and
+    without the spaces that end it (``CON .txt`` is the console too), is in
+    :data:`WINDOWS_RESERVED_NAMES` (``strict``: :data:`WINDOWS_RESERVED_NAMES_STRICT`)."""
     names = WINDOWS_RESERVED_NAMES_STRICT if strict else WINDOWS_RESERVED_NAMES
-    return name.split(".")[0].upper() in names
+    return name.split(".")[0].rstrip(" ").upper() in names
 
 
 def is_safe_name(name: object) -> bool:
@@ -75,6 +82,30 @@ def is_safe_name(name: object) -> bool:
         and not any(ord(c) < 32 or c in '<>:"/\\|?*' for c in name)
         and not is_windows_reserved(name, strict=True)
     )
+
+
+def windows_name_problem(name: str) -> str:
+    """Why Windows cannot hold a test's folder named *name*, in one sentence for the user (""
+    when it can): the name ends with a dot or a space, or it is a device name (``CON``, ``NUL``,
+    ``COM1``…: the strict set, as :func:`is_safe_name` refuses). The one rule and the one
+    wording: the Bench's Rename Test and Studio's New test both say it."""
+    if name.endswith((".", " ")):
+        return "A test name cannot end with a dot or a space."
+    if is_windows_reserved(name, strict=True):
+        return f"A test cannot be named {name}: Windows keeps that name for itself."
+    return ""
+
+
+#: What a file name the app builds never holds: what no file name on a supported OS may hold,
+#: the control characters, and blanks (a run of blanks is one ``_``).
+_NOT_IN_FILE_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]|\s+')
+
+
+def file_name_part(text: str) -> str:
+    """*text* as part of a file name the app builds (a report's, the default name a *Save as*
+    offers): every blank and character a file name cannot hold ``_`` (``SN 7`` is ``SN_7``).
+    A name the user types in a *Save as* stays as typed."""
+    return _NOT_IN_FILE_NAME.sub("_", text.strip())
 
 
 #: The reparse tags of a symlink and of a junction or volume mount point.
@@ -98,6 +129,11 @@ def is_link(path: str | os.PathLike[str]) -> bool:
         st = os.lstat(path)
     except (OSError, ValueError):
         return False
+    return is_link_stat(st)
+
+
+def is_link_stat(st: os.stat_result) -> bool:
+    """Whether an lstat result is a symlink, junction or volume mount point."""
     return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) in _LINK_TAGS
 
 
@@ -127,6 +163,76 @@ def folder_link_under(folder: Path) -> Path | None:
         return next((link for link, to_folder in links_under(folder) if to_folder), None)
     except OSError as exc:
         return Path(exc.filename) if exc.filename else folder
+
+
+def copy_tree(
+    source: Path,
+    target: Path,
+    top: Sequence[os.DirEntry] = (),
+    kept: Mapping[str, bytes] | None = None,
+) -> None:
+    """*source* copied into *target* (a folder already there) in one walk that also proves it:
+    files and folders with their modes and times, a link to a file in *source* as a plain file
+    holding that file's bytes (the same copy on every OS, no link right needed), bytecode left
+    out. Nothing is read twice: *top* is *source*'s entries when it was listed already,
+    *kept* the bytes of the files directly in it read already, by name (written from them);
+    each file is looked at through its listing alone. Raises ValueError at a folder link, a
+    link pointing outside *source* or an entry that is neither a file nor a folder (the
+    caller deletes *target*)."""
+    real: Path | None = None  # resolved at the first link: most trees hold none
+    stack: list[Path] = [source]
+    folders: list[tuple[Path | os.DirEntry, Path]] = [(source, target)]  # each before its own
+    while stack:
+        current = stack.pop()
+        if current is source and top:
+            entries = list(top)
+        else:
+            with os.scandir(current) as found:
+                entries = list(found)
+        skipped = SKIP_BYTECODE(current, [entry.name for entry in entries])
+        for entry in entries:
+            if entry.name in skipped:
+                continue
+            path = Path(entry.path)
+            where = path.relative_to(source)
+            copy = target / where
+            # A followed ``is_dir``: a folder link answers True. A plain file is passed without
+            # an ``lstat`` (as links_under does).
+            to_folder = entry.is_dir()
+            if (to_folder or entry.is_symlink()) and is_link(path):
+                if to_folder:
+                    # A tree holding one cannot be removed without following it.
+                    raise ValueError(
+                        f"{source.name} holds a folder link, {where}: remove it first."
+                    )
+                real = real or source.resolve()
+                if not inside(path.resolve(), real):
+                    raise ValueError(
+                        f"{source.name} holds a link pointing outside it, {where}: remove it first."
+                    )
+                # Then copied below as the file it points to (a broken one is no file).
+            if to_folder:
+                copy.mkdir()
+                folders.append((entry, copy))
+                stack.append(path)
+            elif entry.is_file():
+                with open(copy, "xb") as written:
+                    if kept and current is source and entry.name in kept:
+                        written.write(kept[entry.name])
+                    else:
+                        with open(path, "rb") as read:
+                            shutil.copyfileobj(read, written)
+                shutil.copystat(entry, copy)
+            else:  # a pipe, a socket, a device: opening one could wait for ever
+                raise ValueError(
+                    f"{source.name} holds {where}, which is not a file: remove it first."
+                )
+    for folder, copy in reversed(folders):  # last, deepest first: a copy into one changes its time
+        try:
+            shutil.copystat(folder, copy)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) is None:  # Windows may refuse a folder's times:
+                raise  # not a failure of the copy (as shutil.copytree)
 
 
 def plain_file(folder: Path, name: str) -> Path | None:
@@ -229,16 +335,17 @@ def _drive_letters() -> list[str]:
     return [f"{chr(ord('A') + bit)}:" for bit in range(26) if mask >> bit & 1]
 
 
-def warm_universal_in_background() -> None:
-    """Ask the network providers about every drive letter now, on a daemon thread, so the
+def warm_universal_in_background() -> workers.Job:
+    """Ask the network providers about every drive letter now, on one of the app's workers, so the
     first :func:`universal` on the GUI thread finds its letter answered: the ask can take
-    seconds (``WNetGetConnectionW`` waits for every provider). Call it once at start."""
+    seconds (``WNetGetConnectionW`` waits for every provider). Call it once at start; the job
+    is returned for a test to wait on."""
 
     def warm() -> None:
         for letter in _drive_letters():
             _asked(letter)
 
-    threading.Thread(target=warm, name="drive-names-warm", daemon=True).start()
+    return workers.submit(warm, name="drive-names-warm")
 
 
 def place_key(text: str) -> str:
@@ -322,8 +429,63 @@ def unreachable(path: Path | str) -> str | None:
     try:
         Path(path).exists()
     except OSError as exc:
-        return f"{path} cannot be reached ({exc.strerror or exc}). Check the network connection and try again."
+        return cannot_reach(path, exc)
     return None
+
+
+def cannot_reach(path: Path | str, exc: OSError) -> str:
+    """:func:`unreachable`'s sentence for *path*, which answered *exc*."""
+    return f"{path} cannot be reached ({exc.strerror or exc}). Check the network connection and try again."
+
+
+def folder_stamp(folder: Path | str) -> frozenset | None:
+    """*folder*'s entries as (name, modification time, size) — what ``os.scandir`` gives in one
+    round trip on Windows, a share's included —, None when it cannot be listed. It changes when
+    a file in the folder is written, added, removed or replaced: what a folder watch compares
+    (``ui.folder_watch``), and what a project's open hands that watch of ``config/`` as it
+    was while the open read the project (``project_load.Loaded.config_seen``). Never on the GUI
+    thread."""
+    try:
+        return folder_listing(folder)[0]
+    except OSError:
+        return None
+
+
+def folder_listing(folder: Path | str) -> tuple[frozenset, list[str]]:
+    """*folder*'s :func:`folder_stamp` and the names of the folders in it, from one listing (a
+    project's scan of ``tests/``: what its folder watch is handed). Raises OSError. Never on the
+    GUI thread."""
+    found = []
+    with os.scandir(folder) as entries:
+        for e in entries:
+            try:
+                found.append((e.name, e.stat(follow_symlinks=False), e.is_dir()))
+            except FileNotFoundError:
+                continue  # removed while listed
+    stamp = frozenset((name, s.st_mtime_ns, s.st_size) for name, s, _is_dir in found)
+    return stamp, [name for name, _s, is_dir in found if is_dir]
+
+
+def tree_stamp(folder: Path | str) -> frozenset | None:
+    """:func:`folder_stamp` of *folder* and of every folder below it, each entry by its path under
+    *folder* (``rig/power.py``); never a dot-name, ``__pycache__`` or through a link. None when a
+    folder cannot be listed. Never on the GUI thread."""
+    found, todo = [], [Path(folder)]
+    try:
+        while todo:
+            with os.scandir(at := todo.pop()) as entries:
+                for e in entries:
+                    if e.name.startswith(".") or e.name == "__pycache__":
+                        continue
+                    s = e.stat(follow_symlinks=False)
+                    found.append(
+                        (Path(e.path).relative_to(folder).as_posix(), s.st_mtime_ns, s.st_size)
+                    )
+                    if e.is_dir(follow_symlinks=False):
+                        todo.append(at / e.name)
+    except OSError:
+        return None
+    return frozenset(found)
 
 
 def exists_quiet(path: Path | str) -> bool:
@@ -486,7 +648,13 @@ def swap_into_place(source: Path, target: Path) -> None:
         )
 
 
-def replace_with(target: Path, staging: Path, fill: Callable[[Path], object]) -> None:
+def replace_with(
+    target: Path,
+    staging: Path,
+    fill: Callable[[Path], object],
+    *,
+    owns_staging: Callable[[], bool] | None = None,
+) -> None:
     """Build *target*'s replacement with ``fill(staging)`` (a new folder beside it,
     or a path ``fill`` creates) and :func:`swap_into_place` it. Any failure deletes
     *staging* — except a swap that failed half-way: then *staging* is the new
@@ -497,5 +665,6 @@ def replace_with(target: Path, staging: Path, fill: Callable[[Path], object]) ->
     except SwapIncomplete:
         raise
     except BaseException:
-        rmtree(staging, ignore_errors=True)
+        if owns_staging is None or owns_staging():
+            rmtree(staging, ignore_errors=True)
         raise

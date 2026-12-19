@@ -85,11 +85,9 @@ def part_type(name: str) -> str:
 
 
 def artifact_board(art: dict) -> tuple:
-    """The board an artifact belongs to; a format-1 artifact's is the "no part number" one."""
+    """The board an artifact belongs to; an export's is none."""
     if art["serial"] == "":
         return (None, None, "")
-    if art["format_version"] < 2:
-        return board_key(None, None, art["serial"])
     return board_key(art.get("part_number"), art.get("board_revision"), art["serial"])
 
 
@@ -101,13 +99,12 @@ def artifact_answer(
     board = project.boards.get(slot.board_key)
     if board is not None:
         obj["serial"] = board.serial
-        if obj["format_version"] >= 2:
-            for key in ("part_number", "board_revision"):
-                value = getattr(board, key)
-                if value is None:
-                    obj.pop(key, None)
-                else:
-                    obj[key] = value
+        for key in ("part_number", "board_revision"):
+            value = getattr(board, key)
+            if value is None:
+                obj.pop(key, None)
+            else:
+                obj[key] = value
     if obj.get("store_id") == API_STORE_ID and not state.broken("5.10.artifact-missing"):
         status = state.blobs.check(project.project_id, obj["sha256"], obj["size"])
         if status is not None:
@@ -286,12 +283,8 @@ def _register_board(call: Call, art: dict, key: tuple) -> None:
 def _ensure_slot(state: State, project: Project, key: tuple, art: dict) -> ArtifactSlot:
     """The name's slot; a report's or a draft's first creates its board (§4.11)."""
     if art["kind"] != "export" and not state.broken("5.11.board-created"):
-        two = art["format_version"] >= 2
         state.ensure_board(
-            project,
-            art["serial"],
-            art.get("part_number") if two else None,
-            art.get("board_revision") if two else None,
+            project, art["serial"], art.get("part_number"), art.get("board_revision")
         )
     slot = project.artifacts.get(key)
     if slot is None:

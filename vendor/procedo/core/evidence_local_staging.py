@@ -51,6 +51,8 @@ OWNER = ".owner"  # lease + routing record of a staged directory
 STAGING_SUFFIX = ".new"  # suffix of a staged directory until its lease is in (``stage``)
 #: A staged run whose writer is gone is swept once its newest file is older than this.
 SWEEP_AGE_S = 24 * 3600
+#: How many results of its last commits a store keeps (:meth:`~LocalStaging.committed_result`).
+KEPT_RESULTS = 2  # read once, by the run's history row: a result may hold its files
 
 
 def _owner_record(store: LocalStaging, key: EvidenceKey) -> dict:
@@ -128,6 +130,7 @@ class LocalStaging:
     # A server store's endpoint and its entry -> identity rule (the default ``_names_this``).
     endpoint: Any
     endpoint_identity: Callable[[dict], str]
+    credential_key: Callable[[dict], str]
     #: Whether this store IS the project's configured one (:meth:`bind_to_config`).
     _bound_to_config = False
     #: The ``config.json`` entry it was opened from (``evidence_store.open_store``).
@@ -136,6 +139,11 @@ class LocalStaging:
     #: by its own call. ``None``: the outbox writes the entry into the store's tree itself
     #: (:func:`evidence_outbox.push`).
     send_entry: Callable[[dict, Path, OpContext | None], None] | None = None
+    #: The evidence folder was not there, refused this login or did not answer: whose it is has
+    #: to be proved again (``SharedLayout.prove_again``). Where this store saw the project's mark,
+    #: nothing is read nor sent until it is seen again (:func:`evidence_owner.check_owner`). A
+    #: store with no folder never sets it.
+    to_prove = False
 
     def _init_staging(
         self,
@@ -162,12 +170,30 @@ class LocalStaging:
         self._staging = set()  # run ids staged by this process: never swept
         self._flushing = threading.Lock()
         self._flush_again = False  # a flush asked for while another one ran
+        self._results: dict[str, bytes] = {}  # the result files of the runs committed last
+        self._results_lock = threading.Lock()
 
     @property
     def machine_id(self) -> str:
         if callable(self._machine_id):
             self._machine_id = self._machine_id()
         return self._machine_id
+
+    def committed_result(self, run_id: str) -> bytes | None:
+        """The bytes of the result file of *run_id*, one of the :data:`KEPT_RESULTS` runs this
+        store committed last, as its commit read or wrote them (None: not kept). A committed run's
+        folder is never written again: its history row takes them instead of reading the file the
+        commit just wrote."""
+        with self._results_lock:
+            return self._results.get(run_id)
+
+    def _keep_result(self, run_id: str, result: bytes | None) -> None:
+        if result is None:
+            return
+        with self._results_lock:
+            self._results[run_id] = result
+            while len(self._results) > KEPT_RESULTS:
+                del self._results[next(iter(self._results))]  # the run committed longest ago
 
     @property
     def tag(self) -> str:
@@ -184,6 +210,9 @@ class LocalStaging:
         another store."""
         self._bound_to_config = True
 
+    def prove_again(self) -> None:
+        """Contact was lost: only a store with an evidence folder has to prove it again."""
+
     def check_binding(self) -> None:
         """Refuse (``switched``) once the project's ``config.json`` names another store.
 
@@ -199,8 +228,12 @@ class LocalStaging:
 
     def _names_this(self, spec: dict) -> bool:
         """Whether an entry of this backend opens THIS store: a server store by its
-        endpoint — the identity its credential and its outbox routing are keyed by."""
-        return self.endpoint_identity(spec) == self.endpoint.identity
+        endpoint — the identity its outbox routing is keyed by, and the key of its sign-in (a web
+        server's http and https addresses differ by it alone)."""
+        return (
+            self.endpoint_identity(spec) == self.endpoint.identity
+            and self.credential_key(spec) == self.endpoint.credential_key
+        )
 
     # -- new generations: staged in the LOCAL outbox, whatever the root ---------------
 
@@ -283,10 +316,12 @@ class LocalStaging:
         key = staged.key
         try:
             found = _staged_manifest(staged.path)
-            if found is None:
-                found = _local_manifest(self, staged, manifest)
+            if found is None:  # the entry is published after the manifest: none yet
+                found, result = _local_manifest(self, staged, manifest)
                 _write_json_atomic(staged.path / MANIFEST, found, self.tag)
-            if not evidence_outbox.entry_path(self, staged.run_id).exists():
+                self._keep_result(staged.run_id, result)
+                evidence_outbox.publish_or_quarantine(self, staged.path)
+            elif not evidence_outbox.entry_path(self, staged.run_id).exists():  # a replay
                 evidence_outbox.publish_or_quarantine(self, staged.path)
         except OSError as exc:
             raise os_error(exc, key) from exc

@@ -34,14 +34,29 @@
   "test_evidence_conformance_api.py::test_every_action_reads_back_as_it_went_in_over_the_api[a_name_is_not_a_test_id-api]": [
    "E1"
   ],
+  "test_evidence_conformance_api.py::test_every_action_reads_back_as_it_went_in_over_the_api[a_raw_png_is_stored_compressed_once_and_reads_back_as_stored-api]": [
+   "E1"
+  ],
+  "test_evidence_conformance_api.py::test_every_action_reads_back_as_it_went_in_over_the_api[a_record_holding_floats_json_cannot_hold_reads_back_as_written-api]": [
+   "E1"
+  ],
   "test_evidence_conformance_api.py::test_every_action_reads_back_as_it_went_in_over_the_api[a_rename_moves_no_run_and_no_mark-api]": [
    "E1",
    "E6"
+  ],
+  "test_evidence_conformance_api.py::test_every_action_reads_back_as_it_went_in_over_the_api[a_report_from_what_was_read_ahead_is_the_report_read_now-api]": [
+   "E1"
   ],
   "test_evidence_conformance_api.py::test_every_action_reads_back_as_it_went_in_over_the_api[a_run_reads_back_its_test_name_and_test_id-api]": [
    "E1",
    "E11",
    "E2"
+  ],
+  "test_evidence_conformance_api.py::test_every_action_reads_back_as_it_went_in_over_the_api[a_run_uploaded_while_a_report_reads_it_is_read_where_it_is_now-api]": [
+   "E1"
+  ],
+  "test_evidence_conformance_api.py::test_every_action_reads_back_as_it_went_in_over_the_api[a_runs_pictures_its_cache_let_go_are_fetched_again-api]": [
+   "E1"
   ],
   "test_evidence_conformance_api.py::test_every_action_reads_back_as_it_went_in_over_the_api[a_search_answers_the_same_rows_in_the_same_order-api]": [
    "E1",
@@ -57,6 +72,10 @@
   ],
   "test_evidence_conformance_api.py::test_every_action_reads_back_as_it_went_in_over_the_api[a_sweep_removes_only_what_a_dead_writer_left-api]": [
    "E1"
+  ],
+  "test_evidence_conformance_api.py::test_every_action_reads_back_as_it_went_in_over_the_api[a_truth_is_indexed_as_its_text_and_a_list_or_a_table_nowhere-api]": [
+   "E1",
+   "E2"
   ],
   "test_evidence_conformance_api.py::test_every_action_reads_back_as_it_went_in_over_the_api[annotation_entries_read_back_in_the_order_received-api]": [
    "E1"
@@ -137,6 +156,9 @@
   "test_project_conformance.py::test_a_new_project_holding_a_path_that_never_travels_is_refused_whole[tests/T1/.T1.deleting2/kit.md-api]": [
    "P11"
   ],
+  "test_project_conformance.py::test_a_new_project_holding_a_path_that_never_travels_is_refused_whole[tests/T1/.T1.new-3f9c2a1e/kit.md-api]": [
+   "P11"
+  ],
   "test_project_conformance.py::test_a_new_project_holding_a_path_that_never_travels_is_refused_whole[tests/T1/.bundle_installed.json/kit.md-api]": [
    "P11"
   ],
@@ -213,6 +235,9 @@
    "P11"
   ],
   "test_project_conformance.py::test_a_push_of_a_path_that_never_travels_is_refused_alone[tests/T1/.T1.deleting2/kit.md-api]": [
+   "P11"
+  ],
+  "test_project_conformance.py::test_a_push_of_a_path_that_never_travels_is_refused_alone[tests/T1/.T1.new-3f9c2a1e/kit.md-api]": [
    "P11"
   ],
   "test_project_conformance.py::test_a_push_of_a_path_that_never_travels_is_refused_alone[tests/T1/.bundle_installed.json/kit.md-api]": [
@@ -888,10 +913,6 @@
   "test_server_contract_evidence.py::test_a_file_gone_from_the_api_storage_is_reported_missing": [
    "E1"
   ],
-  "test_server_contract_evidence.py::test_a_format_1_run_belongs_to_the_no_part_number_board": [
-   "E1",
-   "E2"
-  ],
   "test_server_contract_evidence.py::test_a_report_or_a_draft_creates_its_board_and_an_export_none": [
    "E1"
   ],
@@ -918,6 +939,9 @@
   "test_server_contract_evidence.py::test_a_run_set_by_hand_gives_the_pointer_its_ended": [
    "E1",
    "E6"
+  ],
+  "test_server_contract_evidence.py::test_a_runs_unknown_fields_and_its_lot_are_kept_with_the_core_calls_alone": [
+   "E1"
   ],
   "test_server_contract_evidence.py::test_a_tie_an_older_run_and_an_incomplete_one_leave_the_pointer": [
    "E1"
@@ -1100,10 +1124,6 @@
   "test_server_contract_projects.py::test_a_move_meeting_other_files_is_changed_and_moves_nothing": [
    "P11"
   ],
-  "test_server_contract_projects.py::test_a_number_carried_before_releases_is_kept_and_the_next_release_follows_it": [
-   "P11",
-   "import"
-  ],
   "test_server_contract_projects.py::test_a_part_no_file_names_is_ignored_and_not_kept": [
    "P11"
   ],
@@ -1246,6 +1266,11 @@
   "test_server_contract_projects.py::test_each_read_twin_answers_as_its_get": [
    "E1",
    "P11"
+  ],
+  "test_server_contract_projects.py::test_every_kind_of_the_library_is_published_listed_and_read": [
+   "L1",
+   "L2",
+   "L3"
   ],
   "test_server_contract_projects.py::test_have_leaves_out_the_parts_the_reader_holds": [
    "P11"

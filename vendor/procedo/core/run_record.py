@@ -13,8 +13,6 @@ OpenHTF's own JSON are read by the same rules, a missing Procedo key reads as "n
   ``procedo.refs`` (the readings it judges, maybe none) and is named by its Expected line;
 * Bench's verdict is ``metadata.procedo.verdict`` (PARTIAL and SKIP exist only there), else
   OpenHTF's ``outcome``, TIMEOUT shown as ERROR.
-
-A result of Procedo 5.0 or older is no record: :func:`require` refuses it with a message.
 """
 
 from __future__ import annotations
@@ -22,16 +20,16 @@ from __future__ import annotations
 import base64
 import hashlib
 import html
+import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
-#: What a result of Procedo 5.0 or older reads as: this build does not read that format.
-OLD_FORMAT = (
-    "This run was saved by Procedo 5.0 or older; open the project with Procedo 5.0 to see it."
-)
+#: What a result file that is no run record reads as.
+NOT_A_RECORD = "This result is no run record."
 #: The phase Procedo closes a record with: the checks whose step never ran.
 NOT_REACHED = "Not reached"
 _OPENHTF_TRIGGER = "trigger_phase"  # OpenHTF's own first phase: no step of the test
@@ -62,13 +60,10 @@ class NotARecord(ValueError):
 
 
 def require(data: Any) -> dict:
-    """``data`` when it is a run record; :class:`NotARecord` otherwise (an older Procedo's
-    result says so: :data:`OLD_FORMAT`)."""
+    """``data`` when it is a run record; :class:`NotARecord` (:data:`NOT_A_RECORD`) otherwise."""
     if isinstance(data, dict) and isinstance(data.get("phases"), list) and "outcome" in data:
         return data
-    if isinstance(data, dict) and "overall" in data:
-        raise NotARecord(OLD_FORMAT)
-    raise NotARecord("This result is no run record.")
+    raise NotARecord(NOT_A_RECORD)
 
 
 def no_result_record(test: str, description: str) -> dict:
@@ -172,6 +167,11 @@ class Measurement:
     dimensions: tuple[str, ...]  # a dimensioned measurement's axis names
     phase: str
     step: Any  # Procedo's step number, None when not provided
+    phase_index: int = 0  # its phase's place in the record: a loop's turns may share a name
+    phase_limit: bool = False  # a code phase's own limit (``procedo.type``): its turn's value
+    reading_name: str = ""  # its name in its step's line (``procedo.name``: ``scale``), or ""
+    timestamp: bool = False  # a Timestamp's reading (``procedo.timestamp``): local time shown
+    hex_digits: int = 0  # shown in hex, with these digits at least (``procedo.hex``); 0: not in hex
 
     @property
     def is_check(self) -> bool:
@@ -200,13 +200,17 @@ class Measurement:
             return "N/A"
         if self.dimensions and isinstance(self.value, list):
             return _table_html(self.dimensions, self.value, self.units)
-        return html.escape(value_text(self.value, self.units))
+        if self.timestamp:
+            return clock_text(self.value)
+        if self.hex_digits:  # its exact decimal in the tooltip, as in the run view
+            return f'<span title="{int(self.value)}">{hex_text(self.value, self.hex_digits)}</span>'
+        return html.escape(report_value(self.value, self.units))
 
 
 def measurements(record: dict) -> list[Measurement]:
     """Every measurement of the record, in the order it was recorded."""
     out = []
-    for phase in _phases(record):
+    for place, phase in enumerate(_phases(record)):
         step = _dict(phase.get("procedo")).get("step")
         for name, m in _dict(phase.get("measurements")).items():
             if not isinstance(m, dict):
@@ -232,6 +236,11 @@ def measurements(record: dict) -> list[Measurement]:
                     ),
                     phase=str(phase.get("name") or ""),
                     step=extra.get("step", step),
+                    phase_index=place,
+                    phase_limit=extra.get("type") == "phase_limit",
+                    reading_name=str(extra.get("name") or ""),
+                    timestamp=extra.get("timestamp") is True,
+                    hex_digits=_hex_digits(m),
                 )
             )
     return out
@@ -255,24 +264,46 @@ def by_name(found: list[Measurement]) -> dict[str, Measurement]:
     return {m.name: m for m in found}
 
 
-def check_measured_html(check: Measurement, found: dict[str, Measurement]) -> str:
+def by_phase(found: list[Measurement]) -> dict[int, dict[str, Measurement]]:
+    """The readings each phase (its ``phase_index``) took itself, by name."""
+    phases: dict[int, list[Measurement]] = {}
+    for m in found:
+        phases.setdefault(m.phase_index, []).append(m)
+    return {place: by_name(taken) for place, taken in phases.items()}
+
+
+def check_measured_html(check: Measurement, found: Mapping[str, Measurement]) -> str:
     """The Expected row's Measured cell (escaped): each reading the check judges
-    (``{Vout} = 4.96 V``, or why it was not computed: the reading's reason, else the check's),
-    else the check's own value; a check not computed and with none of its readings says why."""
+    (``{Vout} = 4.96 V``; a named one ``{1} scale = 0.2 V/div``; or why it was not computed: the
+    reading's reason, else the check's), else the check's own value; a check not computed and with
+    none of its readings says why."""
     if check.refs is None:
         return (
             html.escape(check.reason) if check.reason and not check.measured else check.value_html()
         )
-    if check.reason and not check.measured and not any(r in found for r in check.refs):
-        return html.escape(check.reason)
+    if not any(r in found for r in check.refs):
+        if check.measured:
+            return check.value_html()  # a check of CSV evidence carries its own measured value
+        if check.reason:
+            return html.escape(check.reason)
     parts = []
-    for ref in check.refs:
+    for i, ref in enumerate(check.refs):
         reading = found.get(ref)
         why = (reading.reason or check.reason) if reading and not reading.measured else ""
         if why:
             parts.append(html.escape(why))
         else:
-            parts.append(f"{{{html.escape(ref)}}} = {reading.value_html() if reading else 'N/A'}")
+            named = (
+                f" {html.escape(reading.reading_name)}" if reading and reading.reading_name else ""
+            )
+            value = reading.value_html() if reading else "N/A"
+            if (
+                not reading
+                and isinstance(check.value, list)
+                and len(check.value) == len(check.refs)
+            ):
+                value = html.escape(report_value(check.value[i], check.units))
+            parts.append(f"{{{html.escape(ref)}}}{named} = {value}")
     return "<br>".join(parts) or "N/A"
 
 
@@ -290,14 +321,23 @@ class Attachment:
 
 def attachments(record: dict) -> list[Attachment]:
     """Every attachment of the record, in the order of its phases."""
+    return [att for att, _held in attachments_held(record)]
+
+
+def attachments_held(record: dict) -> list[tuple[Attachment, dict]]:
+    """Every attachment of the record, in the order of its phases, each with the object of the
+    record that holds it: a copy of a record given to a program gets a field added there."""
     return [
-        Attachment(
-            name=str(name),
-            label=str(a.get("label") or name),
-            file=str(a.get("file") or ""),
-            data=str(a.get("data") or ""),
-            mimetype=str(a.get("mimetype") or ""),
-            reading=str(a.get("reading") or ""),
+        (
+            Attachment(
+                name=str(name),
+                label=str(a.get("label") or name),
+                file=str(a.get("file") or ""),
+                data=str(a.get("data") or ""),
+                mimetype=str(a.get("mimetype") or ""),
+                reading=str(a.get("reading") or ""),
+            ),
+            a,
         )
         for phase in _phases(record)
         for name, a in _dict(phase.get("attachments")).items()
@@ -308,6 +348,8 @@ def attachments(record: dict) -> list[Attachment]:
 #: How a run keeps its pictures and files (``metadata.procedo.attachments``): beside its record,
 #: or inside it as OpenHTF writes them (base64 ``data``).
 SEPARATE, SINGLE = "separate", "single"
+#: Every way a run keeps its pictures and files (``config.json`` -> ``results.attachments``).
+ATTACHMENT_MODES = (SEPARATE, SINGLE)
 
 
 def inlined(record: dict, read: Callable[[str], bytes | None]) -> tuple[dict, list[str]]:
@@ -317,18 +359,20 @@ def inlined(record: dict, read: Callable[[str], bytes | None]) -> tuple[dict, li
     ``read(file)``: the file's bytes, None to leave that attachment beside the record (so is one
     too big to hold). A new dict; no key the record did not have is added but that one."""
     embedded: list[str] = []
-    phases = []
-    for phase in _list(record.get("phases")):
-        if isinstance(phase, dict) and _dict(phase.get("attachments")):
-            phase = {
-                **phase,
-                "attachments": {
-                    name: _inside(att, read, embedded) for name, att in phase["attachments"].items()
-                },
-            }
-        phases.append(phase)
-    found = {**record, "phases": phases} if "phases" in record else record
+    found = _each_attachment(record, lambda att: _inside(att, read, embedded))
     return with_procedo(found, {"attachments": SINGLE}), embedded
+
+
+def _each_attachment(record: dict, made: Callable[[Any], Any]) -> dict:
+    """``record`` with each attachment of its phases as ``made(attachment)`` makes it: a new dict
+    (a record without phases as it is)."""
+    phases = [
+        {**p, "attachments": {name: made(att) for name, att in p["attachments"].items()}}
+        if isinstance(p, dict) and _dict(p.get("attachments"))
+        else p
+        for p in _list(record.get("phases"))
+    ]
+    return {**record, "phases": phases} if "phases" in record else record
 
 
 def _inside(att: Any, read: Callable[[str], bytes | None], embedded: list[str]) -> Any:
@@ -353,14 +397,29 @@ def _inside(att: Any, read: Callable[[str], bytes | None], embedded: list[str]) 
     return inside
 
 
-def calls(record: dict) -> list[dict]:
-    """The ``Call`` steps' records, in the order they ran."""
-    return [
-        c
-        for phase in _phases(record)
-        for c in _list(_dict(phase.get("procedo")).get("calls"))
-        if isinstance(c, dict)
-    ]
+def with_sha1(record: dict, sha1: Mapping[str, str]) -> dict:
+    """``record`` with the ``sha1`` of each attachment whose ``file`` *sha1* names (``{file:
+    sha1}``: the run's PNG pictures as it stores them, compressed) made that one. A new dict; an
+    attachment holding no ``sha1``, or an empty one (its file was not there when the run ended:
+    the engine's word for a file missing), is left so."""
+
+    def kept(att: Any) -> Any:
+        file = str(att.get("file") or "") if isinstance(att, dict) else ""
+        return {**att, "sha1": sha1[file]} if file in sha1 and att.get("sha1") else att
+
+    return _each_attachment(record, kept)
+
+
+def calls(record: dict) -> list[tuple[dict, dict[str, int]]]:
+    """The ``Call`` steps' records, in the order they ran, each with the hex digits its step's readings
+    show with (``{"30": 4}``: :attr:`Measurement.hex_digits`)."""
+    out = []
+    for phase in _phases(record):
+        if made := _list(_dict(phase.get("procedo")).get("calls")):
+            taken = _dict(phase.get("measurements")).items()
+            in_hex = {key: _hex_digits(m) for key, m in taken if isinstance(m, dict)}
+            out += [(call, in_hex) for call in made if isinstance(call, dict)]
+    return out
 
 
 def steps(record: dict) -> list[dict]:
@@ -392,21 +451,86 @@ def log_lines(record: dict) -> list:
     return out
 
 
-def value_text(value: Any, units: str) -> str:
-    """A value with its unit, a base unit's number with the SI prefix that fits it
-    (``1.89 µs``); another integer, or one a float cannot hold exactly, keeps its exact digits
-    (a bus reading); a text stays text."""
+#: The significant digits a measured float shows, the values of a list the report shows (the
+#: engine's ``value_forms.SHOWN_DIGITS`` and ``SHOWN_ITEMS``: the report writes a value as the run
+#: view and the step's FAIL message do).
+SHOWN_DIGITS = 7
+SHOWN_ITEMS = 5
+
+
+def meas_text(value: Any) -> str:
+    """A measured value as the report writes it — the one writer of a value in the report (its
+    measurement table, its Calls rows), the engine's ``value_forms.meas_text``, which the report
+    cannot import, but a text unquoted (the help says so): a whole number with every digit and no
+    ``.0`` (an integer, a float equal to one below 2**53: ``13``, ``10000053``); any other float to 7
+    significant digits, never an exponent — none of a float's noise: a 32-bit reading and
+    ``0.1 + 0.2 + 12.4`` read ``12.7`` —, ``NaN``, ``inf``, ``-inf``; a truth ``TRUE`` / ``FALSE``;
+    a list by its first five values (``[0.1, 0.2, 0.3, 0.4, 0.5, … 3 more]``); anything else as its
+    text."""
     if isinstance(value, bool):
         return "TRUE" if value else "FALSE"
-    number = isinstance(value, float) or (isinstance(value, int) and abs(value) <= 2**53)
-    if number and value and units in _SI_BASES:
+    if isinstance(value, list):
+        shown = [meas_text(item) for item in value[:SHOWN_ITEMS]]
+        shown += [f"… {len(value) - SHOWN_ITEMS} more"] if len(value) > SHOWN_ITEMS else []
+        return f"[{', '.join(shown)}]"
+    if not isinstance(value, float):
+        return str(value)
+    if _whole(value):
+        return str(int(value))
+    if math.isfinite(value):
+        return format(Decimal(f"{value:.{SHOWN_DIGITS}g}"), "f")
+    return "NaN" if math.isnan(value) else "inf" if value > 0 else "-inf"
+
+
+def hex_text(value: Any, digits: int) -> str:
+    """A whole value in hex, *digits* digits at least (``0x001A``): the engine's ``value_forms.hex_text``,
+    which the report cannot import."""
+    return f"0x{int(value):0{digits}X}"
+
+
+def _hex_digits(measurement: dict) -> int:
+    """The digits the engine says a reading shows in hex (``procedo.hex``), 0 when it does not."""
+    digits = _dict(measurement.get("procedo")).get("hex")
+    number = isinstance(measurement.get("measured_value"), int | float)
+    return digits if type(digits) is int and number else 0
+
+
+def clock_text(seconds: float) -> str:
+    """A Timestamp's reading (the clock's seconds) as the local time it is, to the millisecond
+    (``11:02:15.412``): the engine's ``value_forms.clock_text``, which the report cannot import."""
+    moment = datetime.fromtimestamp(seconds)
+    return f"{moment:%H:%M:%S}.{moment.microsecond // 1000:03d}"
+
+
+def report_value(value: Any, units: str) -> str:
+    """A measured value with its unit as the report writes it (:func:`meas_text`): a base unit's
+    number with the SI prefix that fits it (``1.89 µs``, ``470 mA``, ``10 MHz``); an integer whose
+    digits a prefix would cut keeps them all (a counter's ``10000053 Hz``, a bus reading), a whole
+    float as that integer; a truth without its unit. The record keeps SI, not the written unit, so
+    a whole reading in a unit below its base reads 7 digits (``10000053 ns`` is ``10.00005 ms``)."""
+    if isinstance(value, bool):
+        return meas_text(value)
+    if _whole(value):
+        value = int(value)
+    number = isinstance(value, float) or (type(value) is int and _fits(value))
+    if number and value and math.isfinite(value) and units in _SI_BASES:
         scale, prefix = max(
             (p for p in _PREFIXES if abs(value) >= p[0] * 0.9999), default=_PREFIXES[0]
         )
-        return f"{value / scale:.6g} {prefix}{units}"
-    if isinstance(value, float):
-        return f"{value:.6g} {units}".strip()
-    return f"{value} {units}".strip()
+        return f"{meas_text(value / scale)} {prefix}{units}"
+    return f"{meas_text(value)} {units}".strip()
+
+
+def _whole(value: Any) -> bool:
+    """Whether *value* is a float equal to an integer below 2**53, which it holds exactly, so it
+    reads as that integer — the engine's twin is ``value_forms.meas_text``'s whole-number test."""
+    return isinstance(value, float) and value.is_integer() and abs(value) < 2**53
+
+
+def _fits(whole: int) -> bool:
+    """Whether a prefix writes an integer exactly: its significant digits are no more than the 7
+    shown (``10000000`` is ``10 M``, ``10000053`` keeps its digits), and a float holds it."""
+    return abs(whole) <= 2**53 and len(str(abs(whole)).rstrip("0")) <= SHOWN_DIGITS
 
 
 def _dimension_name(dimension: Any, i: int) -> str:
@@ -424,7 +548,7 @@ def _table_html(dimensions: tuple[str, ...], rows: list, units: str) -> str:
     """A dimensioned measurement as a small table: one column per dimension, then the value."""
     head = "".join(f"<th>{html.escape(d)}</th>" for d in (*dimensions, f"value {units}".strip()))
     body = "".join(
-        "<tr>" + "".join(f"<td>{html.escape(value_text(c, ''))}</td>" for c in row) + "</tr>"
+        "<tr>" + "".join(f"<td>{html.escape(report_value(c, ''))}</td>" for c in row) + "</tr>"
         for row in rows
         if isinstance(row, list | tuple)
     )

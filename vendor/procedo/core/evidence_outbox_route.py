@@ -30,10 +30,11 @@ from .evidence_store import (
     EvidenceError,
     OpContext,
     OutboxItem,
+    credential_key,
     open_entry_store,
     open_project_store,
 )
-from .evidence_store_fs import _read_json, require_volume
+from .evidence_store_fs import read_json_file, require_volume
 from .evidence_store_fs_shared import _staged_manifest, _write_json_atomic
 from .project_identity import _release_lock
 
@@ -75,6 +76,20 @@ class Route:
     root: str
     spec: dict | None
     folder: str
+
+
+def route_to(store: evidence_outbox.OutboxStore) -> Route:
+    """Where ``store`` itself is (``evidence_local_staging.destination``)."""
+    at = destination(store)
+    return Route(at["root"], at["store"], at["project_folder"])
+
+
+def arrived(e: dict, to: Route) -> bool:
+    """Whether the entry is recorded for where ``to`` goes, its address included: a web server's
+    http and https addresses are one store (its identity) that two sign-ins reach."""
+    return paths.same_place(to.root, e["root"]) and (
+        to.spec is None or credential_key(e.get("store") or {}) == credential_key(to.spec)
+    )
 
 
 _GONE = "gone"
@@ -163,7 +178,7 @@ def readdress(path: Path, e: dict, to: Route, tag: str, *, detach: bool = False)
     folder): then it names none, so that copy's configuration never pulls it back and it
     goes where it records, on the folder marker's proof (:func:`route`, :func:`may_push`),
     and keeps the project's name for the window that lists it."""
-    now = _read_json(path)
+    now = read_json_file(path)
     if not now:
         return {}
     record = {**now, "root": to.root, "store": to.spec}
@@ -197,9 +212,7 @@ def redirect(
     other caller takes it, and when a push holds it now leaves everything — the next
     flush routes what this copy queued after its configuration (:func:`route`). A
     record that cannot be rewritten is logged and keeps its destination."""
-    to, folder = destination(new), queued_from(new)
-    if paths.same_place(to["root"], old_root):
-        return
+    to, folder = route_to(new), queued_from(new)
     turn = None if turn_held else evidence_outbox_lock._try_lock(outbox, project_id, "push", 0)
     if not turn_held and turn is None:
         log.info(
@@ -210,15 +223,16 @@ def redirect(
         leases, records = outbox.glob(f"*/{OWNER}"), outbox.glob("*.json")
         quarantined = (outbox / evidence_outbox.QUARANTINE).glob("*.json")
         for path in [*sorted(leases), *sorted(records), *sorted(quarantined)]:
-            e = _read_json(path)
+            e = read_json_file(path)
             if (
                 e.get("project_id") != project_id
                 or not paths.same_place(e.get("root"), old_root)
                 or not paths.same_place(evidence_outbox._text(e, "project_folder"), folder)
+                or arrived(e, to)
             ):
                 continue
             try:
-                readdress(path, e, Route(to["root"], to["store"], folder), new.tag)
+                readdress(path, e, to, new.tag)
             except OSError as exc:
                 log.warning(
                     "%s still waits for %s: it could not be re-addressed (%s)",
@@ -246,7 +260,7 @@ def flush_elsewhere(store: evidence_outbox.OutboxStore, ctx: OpContext) -> None:
     marker names the project (``requires_marker``). Never raises: what waits elsewhere
     is no failure of ``store``'s own push."""
     memo: dict = {}
-    targets: dict[tuple[str, str], Route] = {}
+    targets: dict[tuple[str, str, str], tuple[Route, list[str]]] = {}
     for path, e in _waiting(store.outbox):
         if carried_by(e, store):
             continue
@@ -259,24 +273,26 @@ def flush_elsewhere(store: evidence_outbox.OutboxStore, ctx: OpContext) -> None:
         if not waiting_for(e, {} if to is None else e, ROUTE_WAIT):
             continue
         if (
-            not paths.same_place(to.root, e["root"])
+            not arrived(e, to)
             and _readdress_under_turn(store.outbox, path, e, to, store.tag) is None
         ):
             continue
-        targets.setdefault(
-            (e["project_id"], paths.place_key(to.root)), to
-        )  # one store spelled two ways: once
-    for (project_id, _place), to in targets.items():
+        # one store spelled two ways: once; one server's http and https addresses: each
+        target = e["project_id"], paths.place_key(to.root), credential_key(to.spec or {})
+        targets.setdefault(target, (to, []))[1].append(evidence_outbox._entry_id(e))
+    for (project_id, _place, _key), (to, ids) in targets.items():
         root = to.root
         if not evidence_backoff.BACKOFF.due(root):
             continue  # it failed lately: the schedule says when it is tried again
         try:
             if project_id == store.project_id and paths.same_place(root, store.io.identity):
                 # re-addressed to this store: its own flush carries them now
-                evidence_backoff.BACKOFF.attempt(root, lambda: store.flush_outbox(ctx))
+                evidence_backoff.BACKOFF.attempt(root, lambda: store.flush_outbox(ctx), ids)
             else:
                 evidence_backoff.BACKOFF.attempt(
-                    root, lambda project_id=project_id, to=to: _push_through(project_id, to, ctx)
+                    root,
+                    lambda project_id=project_id, to=to: _push_through(project_id, to, ctx),
+                    ids,
                 )
         except (EvidenceError, OSError) as exc:
             log.info("Uploads for %s wait in the outbox: %s", root, exc)
@@ -328,7 +344,7 @@ def _waiting(outbox: Path) -> list[tuple[Path, dict]]:
             staged = _staged_manifest(run_dir)
             if staged:
                 m = {"run_id": run_dir.name, "test": staged.get("test", "")}
-                found.append((lease, {**_read_json(lease), "manifest": m}))
+                found.append((lease, {**read_json_file(lease), "manifest": m}))
     return [
         (p, e)
         for p, e in found

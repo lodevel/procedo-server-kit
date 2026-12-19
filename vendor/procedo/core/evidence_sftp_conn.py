@@ -5,9 +5,9 @@ tree: the tree speaks the :class:`evidence_tree.TreeIO` contract, and the socket
 handshake and paramiko's exceptions live here (``docs/plans/evidence_db_design.md``, "SFTP: a
 full storage type"). Nothing here knows the evidence layout.
 
-* **paramiko is optional** (the ``sftp`` extra). It is imported on the first connection, never
-  at module load, so the app imports and runs without it; choosing SFTP without it is refused
-  with :data:`MISSING_PARAMIKO`, and :func:`paramiko_available` is what a registration asks.
+* **paramiko is installed apart** (:mod:`extra_modules`). It is imported on the first connection,
+  never at module load, so the app imports and runs without it; a connection without it is
+  refused, saying where to install it.
 * **The host key is pinned, never trusted on first use.** The pins live in this machine's
   settings (:mod:`evidence_known_hosts`), keyed by the server (:attr:`SftpEndpoint.
   credential_key`), and reach a connection with the credential itself
@@ -44,7 +44,6 @@ from __future__ import annotations
 import base64
 import errno
 import hashlib
-import importlib.util
 import logging
 import socket
 import struct
@@ -56,19 +55,16 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any
 
-from . import server_log
+from . import evidence_signed_in, server_log
 from .evidence_store import Absent, AuthRequired, EvidenceError
+from .log_redact import hide
+from .storage_driver import load_driver
 
 log = logging.getLogger(__name__)
 
 IDLE_CLOSE_S = 60.0  # an unused channel, or a transport nobody leased, is closed after this
 MAX_IDLE = 4  # parked channels kept; the rest are closed rather than hoarded
 POSIX_RENAME = "posix-rename@openssh.com"  # the atomic replace, where the server offers it
-
-MISSING_PARAMIKO = (
-    "SFTP needs paramiko, which is not installed with this Procedo: install the 'sftp' extra "
-    '(pip install "procedo-bench[sftp]") or choose another storage type.'
-)
 
 Credentials = Callable[[str], tuple[str, str]]  # credential key -> (user, password or passphrase)
 #: credential key -> the pinned host key (:func:`fingerprint`), ``""`` when none is pinned.
@@ -82,20 +78,10 @@ KeyFiles = Callable[[str], str]
 # ---------------------------------------------------------------------------
 
 
-def paramiko_available() -> bool:
-    """Whether the ``sftp`` extra is installed, without importing it (nothing registers
-    without it, and asking must not cost the import)."""
-    return importlib.util.find_spec("paramiko") is not None
-
-
 def load_paramiko() -> Any:
-    """paramiko, imported on first use; its absence is refused in a sentence the user can act
-    on, never an ``ImportError``."""
-    try:
-        import paramiko
-    except ImportError as exc:
-        raise EvidenceError("invalid", MISSING_PARAMIKO) from exc
-    return paramiko
+    """paramiko, imported on first use; one that is missing or blocked is refused in a sentence
+    the user can act on, never an ``ImportError``."""
+    return load_driver("paramiko", "sftp")
 
 
 def wire_errors() -> tuple[type[BaseException], ...]:
@@ -260,10 +246,13 @@ def _where(endpoint: SftpEndpoint) -> str:
 
 
 def _open_socket(endpoint: SftpEndpoint) -> socket.socket:
-    """The TCP connection, its failures in a sentence saying what to check."""
+    """The TCP connection, its failures in a sentence saying what to check. Nagle's algorithm
+    is off, as SSH clients for file transfer turn it off: SFTP is small requests waiting for
+    their answers, and Nagle would hold a request back until the previous packet is
+    acknowledged (a delayed acknowledgement, up to 200 ms on Windows)."""
     timeout = endpoint.timeout_s
     try:
-        return socket.create_connection((endpoint.host, endpoint.port), timeout=timeout)
+        conn = socket.create_connection((endpoint.host, endpoint.port), timeout=timeout)
     except TimeoutError as exc:
         failure = TimeoutError(
             f"Cannot reach {_where(endpoint)}: no answer in {timeout:g} s. Check the host and "
@@ -279,6 +268,8 @@ def _open_socket(endpoint: SftpEndpoint) -> socket.socket:
         raise ConnectionError(
             f"Cannot find {endpoint.host}: this PC does not know that name. Check the host."
         ) from exc
+    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return conn
 
 
 def _handshake(endpoint: SftpEndpoint) -> Any:
@@ -338,7 +329,12 @@ def _private_key(path: str, passphrase: str) -> Any:
         raise AuthRequired(PUTTY_KEY)
     try:
         return paramiko.PKey.from_path(path, passphrase.encode("utf-8") if passphrase else None)
-    except (paramiko.PasswordRequiredException, TypeError) as exc:  # encrypted, none given
+    except (paramiko.PasswordRequiredException, TypeError) as exc:
+        if passphrase:
+            raise AuthRequired(
+                "This key file has no passphrase. Leave Passphrase empty; if one is saved, click "
+                "Remove first. Then Save sign-in."
+            ) from exc
         raise AuthRequired(
             "The key file needs its passphrase. Type it, then Save sign-in."
         ) from exc
@@ -391,6 +387,7 @@ def connect(
         server = endpoint.credential_key
         found = credentials(server) if credentials else ("", "")
         user, secret = found
+        transport.signed_with = secret  # what its channels hide in the server's replies
         user = user or endpoint.user
         key_file = key_files(server) if key_files is not None else getattr(found, "key_file", "")
         pinned = host_keys(server) if host_keys is not None else getattr(found, "host_key", "")
@@ -403,8 +400,8 @@ def connect(
                 transport.auth_publickey(user, _private_key(key_file, secret))
             else:
                 transport.auth_password(user, secret)
-        except paramiko.AuthenticationException as exc:
-            raise SignInRefused(endpoint, user, key_file) from exc
+        except paramiko.AuthenticationException:
+            raise SignInRefused(endpoint, user, key_file) from None
         if not transport.is_authenticated():
             raise SignInRefused(endpoint, user, key_file)
         say(3)  # signed in: what follows is the folder
@@ -437,7 +434,7 @@ _CLIENT: Any = None
 def _client_class() -> Any:
     """paramiko's ``SFTPClient`` that keeps the extensions the server advertises: paramiko reads
     the ``VERSION`` packet and drops them, and ``posix-rename`` must be used only where it is
-    offered."""
+    offered; and whose refusals never repeat the password, which a server may put in one."""
     global _CLIENT
     if _CLIENT is None:
         paramiko = load_paramiko()
@@ -445,6 +442,17 @@ def _client_class() -> Any:
 
         class Client(paramiko.SFTPClient):
             extensions: dict[str, bytes] = {}
+            secret = ""
+
+            def _convert_status(self, msg: Any) -> None:
+                """Every status reply comes in here, raised by its code with the server's text."""
+                try:
+                    super()._convert_status(msg)
+                    return
+                except (OSError, EOFError) as exc:
+                    kind = EOFError if isinstance(exc, EOFError) else OSError
+                    args = [hide(a, self.secret) if isinstance(a, str) else a for a in exc.args]
+                raise kind(*args)  # out of the except: nothing keeps the server's own sentence
 
             def _send_version(self) -> int:
                 msg = paramiko.Message()
@@ -474,7 +482,9 @@ def open_channel(transport: Any, timeout_s: float) -> Any:
             channel.invoke_subsystem("sftp")
         finally:
             watchdog.cancel()
-        return _client_class()(channel)  # the version exchange: bounded by the channel's timeout
+        client = _client_class()(channel)  # the version exchange: bounded by the channel's timeout
+        client.secret = getattr(transport, "signed_with", "")
+        return client
     except BaseException:
         channel.close()
         raise
@@ -514,6 +524,7 @@ class ChannelPool:
         self._generation = 0  # closing retires the leases of earlier generations
         self._lock = threading.Lock()
         self._connecting = threading.Lock()  # one sign-in at a time; the others reuse it
+        evidence_signed_in.opened(endpoint.credential_key, self)
 
     def acquire(self) -> Any:
         """A parked channel PROVED alive, else a new channel on the (re)connected transport."""
@@ -524,13 +535,18 @@ class ChannelPool:
             with self._lock:
                 if not self._idle:
                     break
-                parked, client = self._idle.pop()
+                parked, client = self._idle.pop()  # leased at once: a close waits for it
+                self._leased[client] = (generation, client.get_channel().get_transport())
             if parked >= cutoff and _alive(client):
                 return self._lease(client, generation)
-            _shut(client)
-        transport = self._live_transport()
+            self.release(client, broken=True)
+        opening = object()  # leases the transport while its channel opens: a close waits for it
+        transport = self._reserve(opening, generation)
         try:
             client = open_channel(transport, self.endpoint.timeout_s)
+            with self._lock:
+                self.channels += 1
+            return self._lease(client, generation)
         except EvidenceError:
             raise
         except Exception as exc:
@@ -539,10 +555,28 @@ class ChannelPool:
             failure = translate(exc, self.endpoint.identity)
             if failure is exc:
                 raise
-            raise failure from exc
-        with self._lock:
-            self.channels += 1
-        return self._lease(client, generation)
+            raise failure from None
+        finally:
+            with self._lock:
+                self._leased.pop(opening, None)
+                retired = self._retired(transport)
+            if retired:
+                _close_transport(transport)
+
+    def _reserve(self, opening: object, generation: int) -> Any:
+        """The live transport, leased to *opening*: one closed meanwhile is signed in again."""
+        while True:
+            transport = self._live_transport()
+            with self._lock:
+                if self._transport is transport:
+                    self._leased[opening] = (generation, transport)
+                    return transport
+
+    def _retired(self, transport: Any) -> bool:
+        """Whether *transport* is no longer the pool's and nothing is leased on it."""
+        return transport is not self._transport and not any(
+            t is transport for _g, t in self._leased.values()
+        )
 
     def _lease(self, client: Any, generation: int) -> Any:
         with self._lock:
@@ -574,7 +608,7 @@ class ChannelPool:
                 failure = translate(exc, self.endpoint.identity)
                 if failure is exc:
                     raise
-                raise failure from exc
+                raise failure from None
             with self._lock:
                 closed = generation != self._generation
                 if not closed:
@@ -590,13 +624,13 @@ class ChannelPool:
         retired transport once its last channel is back."""
         with self._lock:
             generation, transport = self._leased.pop(client, (None, None))
-            self._last_use = time.monotonic()
             healthy = not broken and _open(client)
+            if healthy:
+                self._last_use = time.monotonic()
             if healthy and generation == self._generation and len(self._idle) < MAX_IDLE:
                 self._idle.append((time.monotonic(), client))
                 return
-            orphan = transport is not None and transport is not self._transport
-            orphan = orphan and not any(t is transport for _g, t in self._leased.values())
+            orphan = transport is not None and self._retired(transport)
         _shut(client)
         if orphan:
             _close_transport(transport)

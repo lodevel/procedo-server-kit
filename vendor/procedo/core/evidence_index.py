@@ -24,7 +24,8 @@ sweep without ever becoming something a reader has to trust:
   corrects them has run — and a board whose own listing is refused keeps exactly those
   rows, marked stale, instead of going blank.
 * **Time decides, never filename order.** Where two benches hold a record for the
-  same artifact the greater ``at`` wins (ties by shard name). Sorting by shard name
+  same artifact the greater ``at`` wins (ties by shard name); inside one bench's shard
+  the later line wins, whatever its ``at`` (its clock may step back). Sorting by shard name
   alone let a bench whose name sorts last pin a superseded verdict for ever — a
   report republished under its own name, which the report dialog supports, showed
   PASS on every bench while FAIL sat in another shard.
@@ -127,7 +128,7 @@ describes a listed artifact (:func:`_matches`), and the shards alone never list 
 (:func:`_from_shards`).
 
 :mod:`evidence_search`'s shard query merges the SAME shard bytes with the SAME
-precedence (latest ``at`` wins, shard name breaking a tie) for a caller with no
+precedence (:func:`merge`: a shard's later line, then the latest ``at``) for a caller with no
 open store at all — a bare folder, no tree, no ownership check. That reader lives
 there, not here: this module's own protocol code is scanned by
 ``tests/test_evidence_tree_seam.py`` for I/O that bypasses the tree, and a
@@ -190,6 +191,10 @@ Facts = tuple[int, int, int]  # (payload size, sidecar size, sidecar mtime)
 #: inline ``write_artifact`` all reach this, so the lock is not theoretical. Two
 #: PROCESSES on one machine remain a documented risk that gap detection self-corrects.
 _APPEND_LOCK = threading.Lock()
+#: How many lines THIS process appended to a shard about a board, by ``(shard, board
+#: key)``, under :data:`_APPEND_LOCK`: what a reconciliation checks before it appends
+#: what it observed (:func:`reconcile`, :func:`append_records`'s ``unless_moved``).
+_appended: dict[tuple[str, str], int] = {}
 
 
 @dataclass(frozen=True)
@@ -605,8 +610,9 @@ def shards(store: Any, project_id: str, ctx: OpContext | None = None) -> Shards:
 def read_shards(
     store: Any, project_id: str, fetch: Callable[[PurePath], bytes] | None = None
 ) -> Shards:
-    """Read and merge the shards. Precedence is ``at`` — the moment a line was
-    written — with the shard name breaking a tie, never the shard name alone. A
+    """Read and merge the shards. Between shards precedence is ``at`` — the moment a line
+    was written — with the shard name breaking a tie, never the shard name alone; inside
+    one shard the later line (:func:`merge`). A
     REFUSED read raises; an absent shard is simply no lines (this bench's own does not
     exist until it writes one). *fetch* reads one shard's bytes as ``io.read_bytes`` does
     (the default): a search over a server reads them through this PC's copy
@@ -631,14 +637,18 @@ def read_shards(
 def merge(names: list[str], read: Callable[[str], bytes | None]) -> Shards:
     """The shards *names* (``read(name)``: a shard's bytes, ``None`` when it is not there) as
     one view: the format's ONE reader, whoever fetched the bytes — a store's tree here, a bare
-    folder for :func:`evidence_search.read_folder_shards`. Precedence is ``at``, the shard name
-    breaking a tie; a line this build cannot read marks the view incomplete."""
+    folder for :func:`evidence_search.read_folder_shards`. Inside one shard a later line
+    replaces an earlier one, whatever its ``at``: one bench appends its own shard in order, and
+    its clock may step back between two lines (a time sync). Between shards precedence is
+    ``at``, the shard name breaking a tie; a line this build cannot read marks the view
+    incomplete."""
     ranked: dict[Key, tuple[tuple[int, str], dict]] = {}
     complete = True
     for shard in names:
         raw = read(shard)
         if raw is None:
             continue
+        latest: dict[Key, dict] = {}  # this shard's last line per item
         for text in raw.decode("utf-8", "replace").splitlines():
             text = text.strip()
             if not text:
@@ -648,6 +658,8 @@ def merge(names: list[str], read: Callable[[str], bytes | None]) -> Shards:
             if rec is None or key is None:
                 complete = False  # a torn append, or a record this build cannot read
                 continue
+            latest[key] = rec
+        for key, rec in latest.items():
             rank = (_at(rec), shard)
             if key not in ranked or rank >= ranked[key][0]:
                 ranked[key] = (rank, rec)
@@ -663,8 +675,19 @@ def _ensure(store: Any, project_id: str, where: PurePath) -> bool:
     return True
 
 
+def appended(store: Any, project_id: str, board: str) -> int:
+    """How many lines this process has appended to its own shard about *board* (its key)."""
+    with _APPEND_LOCK:
+        return _appended.get((str(folder(store, project_id) / own_shard(store)), board), 0)
+
+
 def append_records(
-    store: Any, project_id: str, records: list[dict], ctx: OpContext | None = None
+    store: Any,
+    project_id: str,
+    records: list[dict],
+    ctx: OpContext | None = None,
+    *,
+    unless_moved: tuple[str, int] | None = None,
 ) -> None:
     """Add ``records`` to THIS bench's shard, in one append.
 
@@ -674,6 +697,12 @@ def append_records(
     refuses the write must still list its reports — the next pass finds the same gap
     and tries again. A CANCELLED write is re-raised: the user stopped it, and that is
     not a cache miss.
+
+    *unless_moved* ``(board, appended(...))``, read before the records were observed: the
+    whole batch is dropped when a line about that board was appended since (a delete, a
+    push), checked under the same lock as the append. Inside one shard the later line
+    wins (:func:`merge`), so a late observation must never land after a newer line; the
+    next pass finds the gap again.
     """
     if not records:
         return
@@ -681,10 +710,19 @@ def append_records(
         json.dumps(r, ensure_ascii=True, sort_keys=True).encode("utf-8") + b"\n" for r in records
     )
     where = folder(store, project_id)
+    shard = str(where / own_shard(store))
     try:
         _memo(ctx, ("evidence-index-dir", project_id), lambda: _ensure(store, project_id, where))
         with _APPEND_LOCK:
+            if unless_moved is not None:
+                board, seen = unless_moved
+                if _appended.get((shard, board), 0) != seen:
+                    log.info("Evidence index: %d record(s) of %s dropped", len(records), board)
+                    return
             store.io.append_bytes(where / own_shard(store), payload)
+            for rec in records:
+                key = (shard, str(rec.get("serial")))
+                _appended[key] = _appended.get(key, 0) + 1
     except EvidenceError as exc:
         if exc.kind == "cancelled":
             raise
@@ -876,9 +914,10 @@ def reconcile(
     if not found.usable:  # <root>/index is somebody's board: leave this store alone
         return _walk(store, where, ctx)
     _stop(ctx)
+    resolved = key_of_path(store._namespace(project_id), where.parent)
+    before = (resolved, appended(store, project_id, resolved))  # see append_records
     observed_at = int(time.time())
     paths = _listing(store, where)
-    resolved = key_of_path(store._namespace(project_id), where.parent)
     if paths is None:  # no trustworthy listing: the shards ARE the answer
         if not found.complete:
             raise EvidenceError(
@@ -901,7 +940,7 @@ def reconcile(
         fresh.append(
             _record(kind, resolved, info, facts, store.machine_id, observed_at=observed_at)
         )
-    append_records(store, project_id, fresh, ctx)
+    append_records(store, project_id, fresh, ctx, unless_moved=before)
     return rows
 
 

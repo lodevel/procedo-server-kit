@@ -5,9 +5,6 @@ A test folder holds a text version (``procedure_text.md``, compiled to ``procedu
 ``test.json`` says which one is active: ``{"active": "text"}`` or ``{"active": "code"}``.
 Without one, a folder with ``procedure_text.md`` is a text test, else one with
 ``openhtf/test.py`` is a code test (every test made before code tests stays a text test).
-``test.json`` may also hold the number the test was stamped with before releases existed
-(``"version"``, and ``"version_sha256"``, the fingerprint it had then: :func:`read_version`); nothing
-writes it any more, ``test_release`` reads it as a release whose files were not kept.
 
 ``test.json`` also holds the test's hidden id, ``"test_id"`` (:data:`TEST_ID`): a lower-case
 UUID the app mints when the test is made (``starter_test``) and, for a test without one, when its
@@ -31,30 +28,36 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
+import unicodedata
 import uuid
 from collections.abc import Collection
 from pathlib import Path
 
 from . import atomic_write, file_cache
 from .file_cache import FileCache
+from .paths import cannot_reach, windows_name_problem
 
 logger = logging.getLogger(__name__)
 
 TEXT = "text"
 CODE = "code"
 TEST_JSON = "test.json"
+#: The text version's canonical text, in its test folder.
+TEXT_FILE = "procedure_text.md"
 #: The code version's folder in a test folder: its ``test.py`` and helper files.
 CODE_DIR = "openhtf"
 #: The code version's script, in its test folder.
 CODE_SCRIPT = f"{CODE_DIR}/test.py"
-#: ``test.json``'s keys for the number stamped before releases: the number (1, 2…) and the
-#: fingerprint (``run_provenance.definition_sha256``) the test had when it got that number.
-VERSION = "version"
-VERSION_SHA256 = "version_sha256"
 #: ``test.json``'s key for the test's hidden id (a lower-case UUID, never its name).
 TEST_ID = "test_id"
+#: ``test.json``'s key naming the version that runs, and the versions it names.
+ACTIVE = "active"
+FORMATS = (TEXT, CODE)
 
-#: The OpenHTF a code test runs on: a bundle ships it when its Python packages say this line.
+#: The OpenHTF phases and code tests run on: the bundle builder adds this line to every bundle's
+#: Python packages (the engine's ``bundle_python_packages.OPENHTF_PIN``).
 OPENHTF_PIN = "openhtf==1.6.3"
 
 #: The starter template's import of ``substep`` (Studio "New test → Code"): a test without the
@@ -111,7 +114,7 @@ def read_test(test_dir: Path, files: FileCache | None = None) -> tuple[str, str,
     text = file_cache.read(path, files)
     if isinstance(text, FileNotFoundError):
         try:  # Python 3.13 raises from exists() when a share drops
-            code = not file_cache.exists(test_dir / "procedure_text.md", files) and (
+            code = not file_cache.exists(test_dir / TEXT_FILE, files) and (
                 file_cache.exists(script_of(test_dir, CODE), files)
             )
         except OSError as exc:
@@ -133,7 +136,7 @@ def format_of(test_json: str | None, names: Collection[str]) -> str:
     """:func:`read_format`'s rule on a test a storage holds: *test_json* the text of its
     ``test.json`` (``None``: it has none), *names* its files' paths in its folder."""
     if test_json is None:
-        return CODE if CODE_SCRIPT in names and "procedure_text.md" not in names else TEXT
+        return CODE if CODE_SCRIPT in names and TEXT_FILE not in names else TEXT
     return _named(test_json)[0] or CODE
 
 
@@ -143,8 +146,8 @@ def _named(text: str | Exception) -> tuple[str, str]:
     data, reason = _parsed(text)
     if reason:
         return "", reason
-    active = data.get("active") if isinstance(data, dict) else None
-    if active not in (TEXT, CODE):
+    active = data.get(ACTIVE) if isinstance(data, dict) else None
+    if active not in FORMATS:
         return "", f'it names no active version, "{TEXT}" or "{CODE}"'
     return active, ""
 
@@ -167,6 +170,66 @@ def is_test_folder(name: str) -> bool:
     dot, a hidden folder (a test Studio is copying, ``.<name>.copying``, or deleting,
     ``.<name>.deleting``). Every list of a project's tests asks it."""
     return not name.startswith(".")
+
+
+#: Said when a test of that name is there already.
+EXISTS = "A test named {name} already exists."
+_INVALID_NAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def folder_name(typed: str) -> str:
+    """A test's name as its folder is made from what was *typed*: the blanks around it dropped,
+    in Unicode NFC — one name typed two ways is one folder on every storage
+    (``data_format.md`` §2). Names compare by ``evidence_tree.name_key``."""
+    return unicodedata.normalize("NFC", typed.strip())
+
+
+def folder_name_problem(name: str, taken: Collection[str] = ()) -> str | None:
+    """Why *name* (as :func:`folder_name` makes it; a blank left at its end is refused) cannot name
+    a new test folder beside the tests *taken* (compared as names: NFC, case folded), None when it
+    can — reading nothing: a window checks it at each key against the tests listed, the folder is
+    made after where it is a worker's, checked there against the disk
+    (:func:`folder_name_problem_in`). Bench's Rename Test, the Sandbox's Convert to test and
+    Studio's New test and Duplicate say the same."""
+    if not name:
+        return "Name cannot be empty."
+    if _INVALID_NAME_CHARS.search(name):
+        return 'A test name cannot hold < > : " / \\ | ? *.'
+    if problem := windows_name_problem(name):  # CON, NUL, COM1…, a trailing dot or blank
+        return problem
+    if name.startswith("."):  # a hidden folder is no test (is_test_folder)
+        return "A test name cannot start with a dot."
+    if len(name) > 200:
+        return "Name is too long (max 200 characters)."
+    key = folder_name(name).casefold()  # a name handed as typed (a wizard's) compares too
+    if any(folder_name(other).casefold() == key for other in taken):
+        return EXISTS.format(name=name)
+    return None
+
+
+def folder_name_problem_in(name: str, tests_dir: Path, renamed: str = "") -> str | None:
+    """:func:`folder_name_problem` against every name *tests_dir* holds now but *renamed* (the
+    folder being renamed, whose case-only rename names it again), read here: where the folder is
+    made or renamed (a worker's), so a twin made since the window listed the tests, or one a
+    case-sensitive disk would keep beside it, is refused. One that cannot be listed says why
+    (:func:`folder_names`)."""
+    try:
+        held = folder_names(tests_dir)
+    except OSError as exc:
+        return cannot_reach(tests_dir, exc)
+    return folder_name_problem(name, [other for other in held if other != renamed])
+
+
+def folder_names(tests_dir: Path) -> list[str]:
+    """Every name *tests_dir* holds now, a folder's or a file's, from one listing; none when it
+    is not there yet. OSError when it cannot be listed (``paths.cannot_reach`` says it): a share
+    that is down too, which Windows says as not found (``paths.is_absent``)."""
+    try:
+        return os.listdir(tests_dir)
+    except FileNotFoundError as exc:
+        if getattr(exc, "winerror", None) in (None, 2, 3):  # the folder itself is absent
+            return []
+        raise  # 53, 67...: the share, not the folder
 
 
 def read_test_id(test_dir: Path, files: FileCache | None = None) -> str:
@@ -284,7 +347,7 @@ def _new_test_json(test_dir: Path) -> dict | None:
     if problem:
         logger.warning("%s: %s No test id given", test_dir, problem)
         return None
-    return {"active": active}
+    return {ACTIVE: active}
 
 
 def read_json(test_dir: Path, files: FileCache | None = None) -> dict | None:
@@ -298,40 +361,27 @@ def read_json(test_dir: Path, files: FileCache | None = None) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def read_version(test_dir: Path, files: FileCache | None = None) -> tuple[int, str] | None:
-    """:func:`version_in` the test in *test_dir*'s ``test.json`` (*files*: the open project's
-    cache)."""
-    return version_in(read_json(test_dir, files) or {})
-
-
-def version_in(data: dict) -> tuple[int, str] | None:
-    """``(number, fingerprint)`` of the version a ``test.json``'s *data* holds; None when it holds
-    none, or one that cannot say (written by hand)."""
-    number, sha256 = data.get(VERSION), data.get(VERSION_SHA256)
-    if type(number) is not int or number < 1 or not isinstance(sha256, str):
-        return None
-    return number, sha256
-
-
 def write_json(test_dir: Path, data: dict) -> None:
-    """The test in *test_dir*'s ``test.json`` holds *data*, written in one step."""
-    atomic_write.write_text(test_dir / TEST_JSON, json.dumps(data) + "\n")
+    """The test in *test_dir*'s ``test.json`` holds *data*, written in one step — with the line
+    ending the file had, or none when it ended without one (a Rename or a Duplicate on Windows
+    changes no ending: same data in, same data out); a new file, or one replaced because it
+    could not be read (:func:`read_json`), takes the platform's."""
+    path = test_dir / TEST_JSON
+    text = json.dumps(data)
+    try:
+        was = path.read_bytes()
+    except FileNotFoundError:
+        was = None
+    if was is None or read_json(test_dir) is None:
+        atomic_write.write_text(path, text + "\n")
+        return
+    ending = b"\r\n" if was.endswith(b"\r\n") else b"\n" if was.endswith(b"\n") else b""
+    atomic_write.write_bytes(path, text.encode("utf-8") + ending)
 
 
 def write_active(test_dir: Path, active: str) -> None:
     """Make *active* (:data:`TEXT` or :data:`CODE`) the version of the test in *test_dir* that
     runs: its ``test.json`` says so (Studio's Text | Code switch, its New test), the rest it holds
-    (its test id, a number stamped before releases) kept — a ``test.json`` that cannot be read is
+    (its test id, any other key) kept — a ``test.json`` that cannot be read is
     replaced."""
-    write_json(test_dir, {**(read_json(test_dir) or {}), "active": active})
-
-
-def ships_openhtf(bundle) -> bool:
-    """Whether *bundle* (``project_bundle.read_active_bundle``'s, None for none) ships OpenHTF:
-    one of the Python packages it pinned."""
-    packages = bundle.manifest.get("python_packages") if bundle is not None else None
-    return any(
-        isinstance(entry, dict)
-        and str(entry.get("resolved", "")).split("==")[0].strip().lower() == "openhtf"
-        for entry in (packages if isinstance(packages, list) else [])
-    )
+    write_json(test_dir, {**(read_json(test_dir) or {}), ACTIVE: active})

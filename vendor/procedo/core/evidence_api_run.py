@@ -13,15 +13,19 @@ Qt-free, I/O-free.
 
 from __future__ import annotations
 
+import calendar
 import math
 import mimetypes
 import re
+import time
 from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
+from . import run_version
 from .evidence_board import board_of, key_of
 from .evidence_store import RESULT_FILE, RunInfo
+from .record_json import non_finite_text
 
 #: A role a manifest may already name (a draft's documents: ``definition``).
 ROLES = ("record", "log", "functions", "definition", "attachment")
@@ -70,6 +74,14 @@ def time_of(value: Any) -> str | None:
     return at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def epoch(stamp: Any) -> float:
+    """A time of an answer, in seconds since 1970 (0: none)."""
+    try:
+        return float(calendar.timegm(time.strptime(str(stamp), "%Y-%m-%dT%H:%M:%SZ")))
+    except ValueError:
+        return 0.0
+
+
 def run_object(
     project_id: str,
     board_key: str,
@@ -113,7 +125,7 @@ def run_object(
         "machine_id": manifest.get("machine_id"),
         "station_id": record.get("station_id"),
         "test_version": test_version if isinstance(test_version, int) and test_version else None,
-        "draft": any(f["role"] == "definition" for f in files),
+        "draft": run_version.of(manifest).draft,  # what ran is no release's: its provenance says
         "definition_sha256": manifest.get("definition_sha256"),
         "bundle_id": bundle.get("id"),
         "bundle_version": bundle.get("version"),
@@ -163,7 +175,7 @@ def _measurement(m: dict[str, Any], key: str, ord_: int) -> dict[str, Any]:
     found: dict[str, Any] = {
         "name": str(m.get("name") or key),
         "ord": ord_,
-        **_value(m.get("measured_value")),
+        **value_fields(m.get("measured_value")),
         "units": units.get("suffix") or None,
         "outcome": outcome if outcome in _MEASUREMENT_OUTCOMES else None,
         "validators": [str(v) for v in m.get("validators") or []] or None,
@@ -173,10 +185,15 @@ def _measurement(m: dict[str, Any], key: str, ord_: int) -> dict[str, Any]:
     return {k: v for k, v in found.items() if v is not None}
 
 
-def _value(value: Any) -> dict[str, Any]:
-    """``value_num`` for a number, ``value_text`` for a text, the exact digits of an integer
-    a double cannot hold and a value JSON cannot (NaN, infinity); neither for anything else."""
-    if isinstance(value, bool) or value is None:
+def value_fields(value: Any) -> dict[str, Any]:
+    """A measured value as a Measurement indexes it (§4.7), on every storage that indexes one — the
+    one mapping, the database's rows' too (:mod:`evidence_db.record_rows`). ``value_num`` holds a
+    number; ``value_text`` a text, ``TRUE`` or ``FALSE`` for a truth, the exact digits of an
+    integer a double cannot hold, and a value JSON cannot (NaN, infinity). A list or a table gets
+    neither: the record keeps it."""
+    if isinstance(value, bool):
+        return {"value_text": "TRUE" if value else "FALSE"}
+    if value is None or isinstance(value, list | dict):
         return {}
     if isinstance(value, int):
         if abs(value) <= _EXACT:
@@ -185,9 +202,7 @@ def _value(value: Any) -> dict[str, Any]:
     if isinstance(value, float):
         if math.isfinite(value):
             return {"value_num": value}
-        return {
-            "value_text": "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
-        }
+        return {"value_text": non_finite_text(value)}
     if isinstance(value, str):
         return {"value_text": value}
     return {}
@@ -212,10 +227,7 @@ def _millis(value: Any) -> str | None:
 
 
 def board_key(item: dict[str, Any]) -> str:
-    """The board key of what an answer names (a run, an artifact, a board); a format-1 item
-    belongs to the "no part number" board whatever it recorded (§4.5)."""
-    if item.get("format_version") == 1:
-        return key_of("", "", str(item.get("serial") or ""))
+    """The board key of what an answer names (a run, an artifact, a board)."""
     return key_of(
         item.get("part_number"), item.get("board_revision"), str(item.get("serial") or "")
     )
@@ -237,7 +249,9 @@ def run_info(run: dict[str, Any]) -> RunInfo:
 
 def manifest_of(run: dict[str, Any]) -> dict[str, Any]:
     """The manifest a materialized run keeps beside its files, in the shape a run folder's
-    ``manifest.json`` has: its row, its board and its files."""
+    ``manifest.json`` has: its row, its board and its files. A draft from a release keeps
+    ``test_version_edited``, so the run says the same ``draft`` wherever it goes next (a move to
+    another server or to the database: ``run_version.of``)."""
     found = {
         "schema_version": 1,
         "run_id": run.get("run_id", ""),
@@ -256,6 +270,7 @@ def manifest_of(run: dict[str, Any]) -> dict[str, Any]:
         "extra": run.get("extra"),
         "definition_sha256": run.get("definition_sha256"),
         "test_version": run.get("test_version"),
+        "test_version_edited": True if run.get("draft") and run.get("test_version") else None,
         "app_version": run.get("app_version"),
         "files": [
             {"name": f.get("name"), "size": f.get("size"), "sha256": f.get("sha256")}

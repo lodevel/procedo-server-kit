@@ -11,8 +11,8 @@ status, ``kind``, ``code`` and body, with the headers every answer carries
 
 Each case writes under a project id of its own (and a serial, a machine id or a storage identity
 of its own where a call reads across projects), so it passes on a server holding anything, run
-after run. A case needing what only the reference server gives (its clock moved, an importer's
-login, a blob taken away) runs only there (:func:`server_target.local_only`).
+after run. A case needing what only the reference server gives (its clock moved, a blob taken
+away) runs only there (:func:`server_target.local_only`).
 
 Each case names the rules it checks, by their ids in ``docs/server_contract/coverage.md``
 (``@pytest.mark.rule``).
@@ -572,7 +572,7 @@ def ev(tmp_path):
 def local(tmp_path):
     """The reference server itself, for the cases only it can serve; with ``ev`` on it."""
     server_target.local_only(
-        "it reaches into the reference server (its clock, its blobs, an importer's login)"
+        "it reaches into the reference server (its clock, its blobs)"
     )
     with server_target.serve(tmp_path / "server", TOKENS) as (base_url, running):
         wire = Wire(base_url)
@@ -835,6 +835,24 @@ def test_the_push_answer_names_the_board_as_first_stored_and_whether_the_run_is_
     assert read["current"] is False
 
 
+@rule("2.2.unknown-fields-kept")
+def test_a_runs_unknown_fields_and_its_lot_are_kept_with_the_core_calls_alone(ev):
+    """§2.2 on any server, the one offering only the core calls included (E1, E3): fields the
+    contract does not name, in a run, a phase and a measurement, come back unchanged, a run's
+    ``lot`` among them (no field of the Run: the lot is the board's, 5.11)."""
+    note = {"x_kit_note": "kept as sent", "x_kit_nested": {"b": [1, "two"], "a": {"c": True}}}
+    measurement = {"name": "V", "ord": 1, "value_num": 1.5} | note
+    phase = {"ord": 1, "name": "Step 1", "attempt": 1, "outcome": "PASS",
+             "measurements": [measurement]} | note  # fmt: skip
+    run = ev.run(phases=[phase], lot="L-RUN", **note)
+    ev.pushed(run)
+    got = ev.read_run(run["run_id"], have=ev.held_versions())
+    assert {k: got.get(k) for k in note} == note, got
+    assert got.get("lot") == "L-RUN", got
+    assert {k: got["phases"][0].get(k) for k in note} == note, got["phases"]
+    assert {k: got["phases"][0]["measurements"][0].get(k) for k in note} == note, got["phases"]
+
+
 @rule("E1.project-id-match")
 def test_a_run_naming_another_project_is_refused(ev):
     run = ev.run(project_id=server_target.fresh_id())
@@ -843,48 +861,6 @@ def test_a_run_naming_another_project_is_refused(ev):
     run = ev.run(project_id=ev.project)
     ev.pushed(run)
     assert ev.read_run(run["run_id"], have=ev.held_versions())["project_id"] == ev.project
-
-
-@rule("5.5.lot-format-2-400")
-def test_a_format_2_run_sending_a_lot_is_refused(ev):
-    run = ev.run(lot="L2611-04")
-    refused(ev.push(run), 400, "bad_request")
-    assert ev.wire.send("GET", ev.path("runs", run["run_id"])).status == 404
-    assert ev.board(run["serial"])["tests"] == []  # less the kit's own run, if any
-    # On a server registering its boards a refusal for the board alone may come first, and the
-    # kit registers it (server_target.BoardSeeds): E4 lists it there.
-    if not server_target.seeds_boards():
-        assert ev.boards() == []
-
-
-@pytest.mark.offer_aware
-@rule("5.5.format-1-board", "E1.answer", "E2.filters")
-def test_a_format_1_run_belongs_to_the_no_part_number_board(ev):
-    """What it recorded stays a record; every call naming a board names the "no part
-    number" one, and E2's part number and revision filters (when the server offers E2) find it
-    only with both empty."""
-    run = ev.run(
-        format_version=1, serial="Old-1", part_number="AX-9", board_revision="C", lot="L-OLD"
-    )
-    answer = ev.pushed(run)
-    assert answer["serial"] == "Old-1"
-    assert "part_number" not in answer and "board_revision" not in answer, answer
-    read = ev.read_run(run["run_id"], have=ev.held_versions())
-    assert read["format_version"] == 1
-    assert (read["part_number"], read["board_revision"], read["lot"]) == ("AX-9", "C", "L-OLD")
-    boards = ev.boards()
-    assert [(b["serial"], b.get("part_number"), b.get("board_revision")) for b in boards] == [
-        ("Old-1", None, None)
-    ]
-    assert [t["test_id"] for t in ev.board("Old-1", None, None)["tests"]] == [TEST_A]
-    assert ev.board("Old-1", "AX-9", "C")["tests"] == []
-    if not ev.offers("E2"):
-        return
-    assert ev.found(part_number="", board_revision="") == [run["run_id"]]
-    assert ev.found(part_number="") == [run["run_id"]]
-    assert ev.found(part_number="AX-9") == []
-    assert ev.found(board_revision="C") == []
-    assert ev.found(lot="l-old") == [run["run_id"]]
 
 
 @rule("E1.run-conflict")
@@ -1517,7 +1493,7 @@ def test_e2_each_filter_finds_exactly_its_runs_newest_first(ev):
         extra={"customer": "acme"}, phases=measured("vout", value_num=7.5),
     )  # fmt: skip
     r3 = ev.run(
-        format_version=1, serial="FX-3", test_id=TEST_B, verdict="ERROR", lot="L-OLD",
+        serial="FX-3", part_number=None, board_revision=None, test_id=TEST_B, verdict="ERROR",
         start=4320, ended=4321, phases=measured("Vout", value_text="n/a"),
     )  # fmt: skip
     r4 = ev.run(serial="Fx-1", start=7200, complete=False)
@@ -1545,7 +1521,6 @@ def test_e2_each_filter_finds_exactly_its_runs_newest_first(ev):
         (("part_number", ""), ("board_revision", "")): [i3],
         (("board_revision", "c"),): [i2],
         (("lot", "l7"),): [i4, i1],
-        (("lot", "l-old"),): [i3],
         (("field", "Site"), ("field_value", "LYON")): [i4, i1],
         (("field", "Customer"), ("field_value", "acme")): [i1],
         (("field", "site"), ("field_value", "lyon")): [],
@@ -2185,12 +2160,12 @@ def test_e13_purges_what_was_deleted_strictly_longer_ago_than_the_retention(loca
 
 
 @rule("E13.pointer-of-purged")
-def test_e13_purging_a_run_a_pointer_still_names_hands_the_pointer_on(local):
+def test_e13_purging_a_run_a_pointer_still_names_hands_the_pointer_on(ev):
     """Only an imported delete on a server offering E6 leaves a pointer naming a deleted run
-    (§6.7; without E6 it hands the pointer on), so this runs on
-    the reference server only."""
-    _running, ev = local
-    server_target.needs(ev.wire.base_url, "E6")
+    (§6.7; without E6 it hands the pointer on): a server offering E6, E11, E13 and the import,
+    the importer's login given."""
+    server_target.needs(ev.wire.base_url, "E6", "E11", "E13", "import")
+    server_target.token("importer")  # without the importer's login: skipped before any write
     older, current = ev.run(start=0, ended=10), ev.run(start=1, ended=20)
     ev.pushed(older)
     ev.pushed(current)

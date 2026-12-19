@@ -25,7 +25,7 @@ from pathlib import Path
 
 from .evidence_shared_manifest import MANIFEST
 from .evidence_store import EvidenceError
-from .evidence_store_fs import _read_json
+from .evidence_store_fs import read_json_file
 from .evidence_tree import safe_relative
 
 #: Why each file of a cached generation is not in it, written by its fetch.
@@ -42,6 +42,11 @@ _WHY = {
     DAMAGED: "damaged, not shown",
     UNREACHABLE: "storage not reachable, will retry",
 }
+
+
+def why_text(why: str) -> str:
+    """The words for a reason: ``storage not reachable, will retry``."""
+    return _WHY.get(why, why)
 
 
 def missing_text(name: str, why: str) -> str:
@@ -63,18 +68,27 @@ def count_text(missing: int) -> str:
     return f"{missing} file{'s' * (missing != 1)} missing"
 
 
-def missing_files(run_dir: Path, manifest: dict | None = None) -> dict[str, str]:
+def listed(manifest: dict, role: str | None = None) -> list[dict]:
+    """The files *manifest* lists, in its order; *role*: only those it gives that role."""
+    files = manifest.get("files") or []
+    return [entry for entry in files if role is None or entry.get("role") == role]
+
+
+def missing_files(
+    run_dir: Path, manifest: dict | None = None, *, role: str | None = None
+) -> dict[str, str]:
     """``{name: why}`` of each file the manifest in ``run_dir`` lists that is not there to read,
     in manifest order; ``{}`` for a run folder without a manifest. Why is what the fetch
     recorded, else ``not_found`` for an absent file, ``unreachable`` for one the disk did not
     answer for and ``damaged`` for one of another size. A file placed since the record was
     written (a retried fetch) is not missing. *manifest*: the run's, read already (a history's
-    listing), so it is not opened again."""
-    recorded = _read_json(run_dir / MISSING)
+    listing), so it is not opened again. *role*: only the files the manifest gives that role
+    (``definition``: the documents a run of a draft ran with)."""
+    recorded = read_json_file(run_dir / MISSING)
     if manifest is None:
-        manifest = _read_json(run_dir / MANIFEST)
+        manifest = read_json_file(run_dir / MANIFEST)
     found: dict[str, str] = {}
-    for entry in manifest.get("files") or []:
+    for entry in listed(manifest, role):
         name = str(entry.get("name", ""))
         try:
             size = run_dir.joinpath(*safe_relative(name, "posix")).stat().st_size

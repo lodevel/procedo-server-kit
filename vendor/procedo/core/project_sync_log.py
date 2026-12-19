@@ -9,7 +9,9 @@ SFTP, the web server, the database): each pass and each server operation of
   and reason.
 * A failure is said once per outage (:class:`failure_log.Repeats`): an ERROR the first time,
   with the server's request id when there is one, then ``still failing`` now and then, then
-  ``works again``. A cancel is no failure.
+  ``works again``. A server the network does not answer for (unreachable, timeout) is a
+  WARNING instead: the working copy goes on offline and syncs once it is back. A refused
+  sign-in, a project or folder not found, a refusal stay ERRORs. A cancel is no failure.
 
 The project is named by its own name (its working copy's record), never the working copy's
 folder. Only paths and counts are logged, never a file's content.
@@ -30,22 +32,28 @@ from . import failure_log, project_origin
 
 log = logging.getLogger(__name__)
 
-_repeats = failure_log.Repeats(log)
+_repeats = failure_log.Repeats(log, waits=failure_log.NO_ANSWER)  # offline: a wait
 _said_lock = threading.Lock()
 _said: set[tuple[str, str, str]] = set()  # (how, path, why) warned this session
 #: A working copy's project name, by the copy: (its record, the record's mtime, the name).
 _names: dict[str, tuple[Path, int | None, str]] = {}
 
 
-def logged(kind: str, project_at: int = 0) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+def logged(
+    kind: str, place_at: int | None = None
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """The operation *kind* (``Pull``, ``Push``, ``Release``…) said in the log. The project is
-    the argument at *project_at*: a working copy, or its place on the server (a checkout has
-    no working copy yet; a publish's copy is still a local folder)."""
+    the working copy, the first argument; with *place_at*, its place on the server, the argument
+    there (a checkout has no working copy yet; a publish's copy is still a local folder), named
+    by its last part: nothing is read for it, the operation reads what it needs itself."""
 
     def wrap(method: Callable[..., Any]) -> Callable[..., Any]:
         @functools.wraps(method)
         def call(self: Any, *args: Any, **kwargs: Any) -> Any:
-            project = project_name(args[project_at]) if len(args) > project_at else ""
+            if place_at is None:
+                project = project_name(args[0]) if args else ""
+            else:
+                project = place_name(args[place_at]) if len(args) > place_at else ""
             subject = f"Sync of {project}"
             log.debug("%s started: %s", kind, project)
             started = time.monotonic()
@@ -78,6 +86,11 @@ def project_name(where: Any) -> str:
         name = _recorded_name(path)
         if name:
             return name
+    return place_name(where)
+
+
+def place_name(where: Any) -> str:
+    """The last part of *where* (a place on the server, a folder), ``\\`` or ``/`` alike. No I/O."""
     return PurePath(str(where).replace("\\", "/")).name or str(where)
 
 

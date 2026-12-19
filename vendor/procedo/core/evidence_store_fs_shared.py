@@ -5,7 +5,8 @@
 :class:`FsTree`, plus what only a filesystem root does: ``check_access`` probes with a
 real file, and :func:`create_folder` makes the evidence folder when it is CHOSEN
 (project creation, settings Apply, a Move) — never on a write: a push that meets a
-missing folder waits (``not_found``, "evidence folder not found"). Like every shared-layout
+missing folder waits (:class:`~evidence_store.FolderMissing`), and a read of one never reads
+as "no results". Like every shared-layout
 store, a local disk and a share alike, it stages runs AND artifacts in the durable
 outbox (:mod:`evidence_outbox`); the flush is the only writer of new runs and
 artifacts. Every staged directory
@@ -20,6 +21,7 @@ uses them from :mod:`evidence_local_staging`.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -28,7 +30,7 @@ import shutil
 import threading
 import time
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -36,7 +38,15 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import Any
 
-from . import app_settings, atomic_write, evidence_store_fs, run_provenance, run_record, test_format
+from . import (
+    app_settings,
+    atomic_write,
+    evidence_store_fs,
+    run_png,
+    run_provenance,
+    run_record,
+    test_format,
+)
 from .evidence_folder_access import store_write, tree_write, writer_guard
 from .evidence_local_staging import OWNER, configured_here
 from .evidence_owner import check_owner, mark_owner
@@ -54,8 +64,17 @@ from .evidence_store import (
     guard_component,
     register,
 )
-from .evidence_store_fs import _read_json
-from .evidence_tree import OperationScope, ScopeLocal, enter_scope, make_dirs, safe_relative
+from .evidence_store_fs import read_json_file
+from .evidence_tree import (
+    OperationScope,
+    ScopeLocal,
+    enter_scope,
+    lost,
+    make_dirs,
+    missing_root,
+    refuse_missing_root,
+    safe_relative,
+)
 from .paths import is_link, rmtree, same_place, sha256_file
 
 log = logging.getLogger(__name__)
@@ -113,23 +132,62 @@ def _payload_files(root: Path) -> list[Path]:
     return sorted(found)
 
 
-def _file_entries(files: list[tuple[Path, str]]) -> list[dict[str, Any]]:
+def _file_entries(
+    files: list[tuple[Path, str]], hashed: Mapping[str, tuple[str, int]]
+) -> list[dict[str, Any]]:
     """Each payload file's manifest entry; the documents a draft ran with also say their role
-    (``run_provenance.role``: ``definition``)."""
-    return [
-        {
-            "name": name,
-            "size": p.stat().st_size,
-            "sha256": sha256_file(p),
-            **({"role": role} if (role := run_provenance.role(name)) else {}),
-        }
-        for p, name in files
-    ]
+    (``run_provenance.role``: ``definition``). A file *hashed* gives (by its name: ``(sha256,
+    size)`` of the bytes the commit just read or wrote) is not read again."""
+    entries = []
+    for p, name in files:
+        sha256, size = hashed.get(name) or (sha256_file(p), p.stat().st_size)
+        role = run_provenance.role(name)
+        entries.append(
+            {"name": name, "size": size, "sha256": sha256, **({"role": role} if role else {})}
+        )
+    return entries
 
 
-def _local_manifest(store: Any, staged: StagedRun, manifest: dict) -> dict:
+def _hashed(data: bytes) -> tuple[str, int]:
+    """``(sha256, size)`` of *data*, as a manifest entry names a file."""
+    return hashlib.sha256(data).hexdigest(), len(data)
+
+
+def _compress_pictures(root: Path, tag: str, hashed: dict[str, tuple[str, int]]) -> dict[str, str]:
+    """Each PNG of the run staged in ``root`` saved again in its place, compressed without loss
+    when that is worth it (:func:`run_png.compressed`); ``{name: sha1}`` of each one as it is
+    stored now, by its ``/`` path in the run — compressed by this commit or an earlier try of it,
+    or kept — for the record's one rewrite (if that rewrite fails, logged, the record keeps the
+    engine's sha1 of the raw file, as it keeps no provenance: nothing reads an attachment's
+    sha1), and its :func:`_hashed` in *hashed* for the manifest. A document the run keeps
+    (``definition/``, :func:`run_provenance.keep_documents`) stays byte for byte. One that cannot
+    be read or written, or is too big to hold, stays as it is (logged): the run is never refused
+    for it."""
+    stored = {}
+    for path in _payload_files(root):
+        name = path.relative_to(root).as_posix()
+        if path.suffix.lower() != ".png" or run_provenance.role(name):
+            continue
+        try:
+            data = path.read_bytes()
+        except (OSError, MemoryError) as exc:
+            log.warning("%s is saved as it is: %r", path, exc)
+            continue
+        try:
+            smaller = run_png.compressed(data)
+            if smaller is not data:
+                _write_file(path, smaller, tag)
+                data = smaller
+        except (OSError, MemoryError) as exc:
+            log.warning("%s is saved as it is: %r", path, exc)
+        stored[name], hashed[name] = hashlib.sha1(data).hexdigest(), _hashed(data)
+    return stored
+
+
+def _local_manifest(store: Any, staged: StagedRun, manifest: dict) -> tuple[dict, bytes | None]:
     """The manifest of a generation staged on LOCAL disk: every payload file hashed,
-    and what the run produced.
+    and what the run produced; with the bytes its result file holds when the commit read or
+    wrote them (None: it did neither).
 
     One implementation for both backends — a generation is staged locally whatever the
     root, because the runner hands ``StagedRun.path`` to a subprocess. ``store`` supplies
@@ -147,35 +205,42 @@ def _local_manifest(store: Any, staged: StagedRun, manifest: dict) -> dict:
         root = getattr(store, "project_root", None)
         name = test_format.name_of(root, test_id) if root is not None else ""
         prov = run_provenance.for_run(root, name)
-    # Before hashing: a run of a draft keeps the documents it ran with; the result file carries
+    # Before hashing: the run's PNG pictures compressed without loss (their record's sha1 with
+    # them); a run of a draft keeps the documents it ran with; the result file carries
     # the same provenance, operator, board details (``run_fields.RunFields.recorded``) and serial
     # as the manifest, this PC's station name and, when the project keeps a run in one file, the
     # run's files (what it read at the run's start).
     board = manifest.get("run_fields") or {}
+    # What the runner or the commit read or wrote: never read again.
+    hashed: dict[str, tuple[str, int]] = dict(manifest.get("hashed") or {})
+    pictures = _compress_pictures(staged.path, store.tag, hashed)
     run_provenance.keep_documents(staged.path, prov)
     inline = set()
     if prov.attachments == run_record.SINGLE:
         inline = {p.relative_to(staged.path).as_posix() for p in _payload_files(staged.path)}
         inline -= run_provenance.SAVE_OWN
-    run_provenance.record_in_results(
+    result = run_provenance.record_in_results(
         staged.path,
         "provenance",
         lambda: {**run_provenance.results_fields(prov, manifest.get("operator") or ""), **board},
         {"dut_id": manifest.get("serial_number"), "station_id": app_settings.station_id()},
         inline,
+        pictures,
     )
     files = [(p, p.relative_to(staged.path).as_posix()) for p in _payload_files(staged.path)]
     for _p, name in files:
         safe_relative(name, store.io.flavour)
-    complete = (staged.path / RESULT_FILE).is_file()
-    return {
+    complete = result is not None or (staged.path / RESULT_FILE).is_file()
+    if result is not None:
+        hashed[RESULT_FILE] = _hashed(result)
+    found = {
         "schema_version": 1,
         "run_id": staged.run_id,
         "test": unicodedata.normalize("NFC", prov.test),
         "test_id": test_id,
         "started": manifest.get("started") or _run_started(staged.run_id),
         "ended": _iso(_utc_now()),
-        "verdict": run_record.verdict(_read_json(staged.path / RESULT_FILE)) if complete else "",
+        "verdict": _verdict(staged.path, result) if complete else "",
         "machine_id": store.machine_id,
         "complete": complete,
         "operator": manifest.get("operator") or "",
@@ -186,8 +251,17 @@ def _local_manifest(store: Any, staged: StagedRun, manifest: dict) -> dict:
         "test_version": prov.test_version,
         "test_version_edited": prov.test_version_edited,
         "app_version": prov.app_version,
-        "files": _file_entries(files),
+        "files": _file_entries(files, hashed),
     }
+    return found, result
+
+
+def _verdict(run_dir: Path, result: bytes | None) -> str:
+    """The run's verdict, from *result*, the result file's bytes the commit read or wrote; read
+    from the file when the commit did neither (a record it could not rewrite)."""
+    if result is None:
+        return run_record.verdict(read_json_file(run_dir / RESULT_FILE))
+    return run_record.verdict(json.loads(result))
 
 
 def _fsync(path: Path) -> None:
@@ -241,21 +315,33 @@ def _append_file(path: Path, data: bytes) -> None:
 
 
 def _copy_atomic(src: Path, dst: Path, tag: str, *, verify: bool = False) -> None:
-    """copyfile, fsync, times, replace. Only the timestamps travel (exports keep their
+    """Copy, fsync, set times, replace. Only the timestamps travel (exports keep their
     ``generated`` dates): the store owns its files, so a read-only source attribute
     must not make a stored copy undeletable or un-replaceable. ``verify``: the
     ``.part`` must be byte-identical to ``src`` before it replaces anything; a
     mismatch removes it and is ``corrupt``."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f"{dst.name}.{tag}.part")
-    shutil.copyfile(src, tmp)
+    if verify:
+        digest = hashlib.sha256()
+        with src.open("rb") as source, tmp.open("wb") as target:
+            before = os.fstat(source.fileno())
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+                target.write(block)
+    else:
+        shutil.copyfile(src, tmp)
     _fsync(tmp)
+    st = src.stat()
     if verify and (
-        tmp.stat().st_size != src.stat().st_size or sha256_file(tmp) != sha256_file(src)
+        not os.path.samestat(before, st)
+        or before.st_size != st.st_size
+        or before.st_mtime_ns != st.st_mtime_ns
+        or tmp.stat().st_size != st.st_size
+        or sha256_file(tmp) != digest.hexdigest()
     ):
         tmp.unlink(missing_ok=True)
         raise EvidenceError("corrupt", f"{dst.name} does not match its source after the copy")
-    st = src.stat()
     os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
     atomic_write.replace(tmp, dst)
 
@@ -298,35 +384,38 @@ def missing_parent(root: Path) -> str:
     )
 
 
-def folder_not_found(root: PurePath) -> str:
-    """What a write says when the evidence folder is not there: the uploads wait."""
-    return f"evidence folder not found: {root}"
-
-
-def create_folder(store: FilesystemStore, project_id: str) -> None:
+def create_folder(store: FilesystemStore, project_id: str, *, make: bool = True) -> bool:
     """Create the project's evidence folder and mark it as this project's — the ONE
     place it is made, at the moments it is chosen: a new project (and the open that
     gives a project its default entry), Apply in the project settings, a Move. A
     folder another project's marker owns is refused, a missing PARENT is a typo and is
-    refused by name (:func:`missing_parent`); an existing folder of ours is left as is."""
+    refused by name (:func:`missing_parent`); an existing folder of ours is left as is. Whether
+    it was made. Without *make* (the project had one: only the user may say an empty one takes
+    its place) a missing one is refused too (``NO_FOLDER``)."""
+    if make:
+        store._marked.clear()  # chosen now: no mark is expected there
     check_owner(store, project_id)
-    root = store.root
-    if not root.is_dir():
-        evidence_store_fs.require_volume(root)  # a dead share is unreachable, not missing
-        problem = missing_parent(root)
+    if not store.root.is_dir():
+        store.io.require_volume()  # a dead share is unreachable, not missing
+        if not make:
+            raise evidence_store_fs.os_error(missing_root(store.io))
+        problem = missing_parent(store.root)
         if problem:
             raise EvidenceError("not_found", problem)
         try:
-            root.mkdir(exist_ok=True)
+            store.root.mkdir(exist_ok=True)
         except OSError as exc:
             raise evidence_store_fs.os_error(exc) from exc
+        mark_owner(store, project_id)
+        return True
     mark_owner(store, project_id)
+    return False
 
 
 def _staged_manifest(run_dir: Path) -> dict | None:
     """A staged or outbox generation's manifest (local disk); ``None`` = none yet or
     unreadable."""
-    return _read_json(run_dir / MANIFEST) or None
+    return read_json_file(run_dir / MANIFEST) or None
 
 
 # ---------------------------------------------------------------------------
@@ -386,6 +475,8 @@ class FsTree:
     #: A file put here keeps its source's modification time (:func:`_copy_atomic`), so the
     #: sync can tell the file it just sent from one another bench saved right after.
     keeps_mtime = True
+    root_lost: Callable[[], None] | None = None  # see ``evidence_tree.lost``
+    root_answered: Any = None
 
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -421,21 +512,31 @@ class FsTree:
         scope = self._local.scope
         if scope is not None and folder in scope.listings:
             return scope.listings[folder]
-        if folder.is_dir():
-            names = os.listdir(folder)
-        else:  # absent — or a dead share, which ``is_dir`` cannot tell apart: ask its volume
-            self._require_volume(scope)
-            names = None
+        try:
+            names = os.listdir(folder) if folder.is_dir() else None
+        except OSError as exc:
+            lost(self, folder, exc)
+            raise
+        if names is None:
+            # absent — or a dead share, which ``is_dir`` cannot tell apart: ask its volume
+            self.require_volume(scope)
+            if self.root_lost is not None:
+                refuse_missing_root(self, folder)
         if scope is not None:
             scope.listings[folder] = names
         return names
 
-    def _require_volume(self, scope: Any) -> None:
+    def require_volume(self, scope: Any = None) -> None:
         """The tree contract: a listing that could not be made raises, never answers
-        "absent" — ``ConnectionError`` when the root's volume does not answer."""
+        "absent" — ``ConnectionError`` when the root's volume does not answer (another disk
+        may then take its letter: ``evidence_tree.lost``)."""
         if getattr(scope, "volume_answered", False):
             return
-        evidence_store_fs.require_volume(self.root)
+        try:
+            evidence_store_fs.require_volume(self.root)
+        except ConnectionError as exc:
+            lost(self, self.root, exc)
+            raise
         if scope is not None:
             scope.volume_answered = True
 
@@ -471,7 +572,7 @@ class FsTree:
         try:
             first = _enumerate(base, "", prune)
         except (FileNotFoundError, NotADirectoryError):
-            self._require_volume(self._local.scope)
+            self.require_volume(self._local.scope)
             raise EvidenceError(
                 "not_found", f"the project folder is not on the server: {base}"
             ) from None
@@ -522,7 +623,10 @@ class FsTree:
 
     @tree_write
     def mkdir(self, folder: Path) -> None:
-        folder.mkdir(exist_ok=True)
+        try:
+            folder.mkdir()
+        except FileExistsError:
+            pass  # made meanwhile (another operation): a file in its place fails the write into it
 
     @tree_write
     def mkdir_exclusive(self, folder: Path) -> bool:
@@ -655,7 +759,7 @@ class FilesystemStore(SharedLayout):
     @contextmanager
     def _writing_root(self):
         """Hold the root in place for one operation. A missing folder is the OPERATION's
-        to report ("evidence folder not found", ``_mkdir_safe``) — on every platform: the
+        to report (:func:`missing_root`, ``_mkdir_safe``) — on every platform: the
         Windows guard cannot open it, and where there is no guard nothing says otherwise."""
         self.check_binding()
         guard = writer_guard(self.root)
@@ -707,13 +811,13 @@ class FilesystemStore(SharedLayout):
 
         The owner's rule (2026-10-23): the evidence folder is created when it is chosen
         (:func:`create_folder`), and a write NEVER creates it. A folder that was deleted,
-        or a share mounted elsewhere, is said ("evidence folder not found") and the
+        or a share mounted elsewhere, is said (:func:`missing_root`) and the
         uploads wait for it, instead of a fresh empty folder quietly taking the runs.
         Ownership is ``evidence_owner.mkdir_owned``'s job."""
         self.check_binding()
         if not self.root.is_dir():
-            evidence_store_fs.require_volume(self.root)  # a dead share is unreachable, not missing
-            raise EvidenceError("not_found", folder_not_found(self.root))
+            self.io.require_volume()  # a dead share is unreachable, not missing
+            raise evidence_store_fs.os_error(missing_root(self.io))
         make_dirs(self.io, self.root, target)
 
     def local_path(self, key: EvidenceKey, ctx: OpContext | None = None) -> Path:
@@ -761,7 +865,7 @@ class FilesystemStore(SharedLayout):
                 raise EvidenceError(
                     "not_found",
                     missing_parent(self.root)
-                    or f"{self.root} does not exist yet — Apply creates it",
+                    or f"{self.root} does not exist yet — Apply offers to make it",
                 )
             with self._writing_root():
                 try:

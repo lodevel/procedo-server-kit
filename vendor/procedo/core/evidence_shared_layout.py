@@ -327,7 +327,9 @@ class SharedLayout(LocalStaging):
             machine_id=machine_id, project_root=project_root, project_id=project_id, outbox=outbox
         )
         self._owned = set()  # ids whose ownership of the root is proved
-        self._marked = set()  # ... and whose marker is known to be there
+        self._marked = set()  # ... and whose marker was seen there
+        self._loss = object()  # the last loss of the folder (:meth:`prove_again`)
+        self.io.root_lost = self.prove_again
         self._mark_lock = threading.Lock()  # serializes THIS store's marker write
 
     def latency_class(self) -> str:
@@ -351,6 +353,22 @@ class SharedLayout(LocalStaging):
         if not project_id:
             raise EvidenceError("invalid", "the shared layout needs a project_id")
         return self.root
+
+    def prove_again(self) -> None:
+        """What answers next at the evidence folder's place may be another project's
+        (:attr:`to_prove`)."""
+        self._loss = object()  # first: a proof begun before it counts for nothing
+        self.to_prove = True
+        self._owned.clear()
+
+    def _nothing_there(self) -> list:
+        """What a read of the index, of the trash or of the exports that met nothing answers:
+        ``[]``, or the refusal when the evidence folder itself is not there."""
+        try:
+            self.io.list_names(self.root)
+        except OSError as exc:
+            raise os_error(exc) from exc
+        return []
 
     def _board_dir(self, project_id: str, board: str) -> PurePath:
         """A board's folder (*board* is its key, :func:`board_folder`) — and one of the
@@ -383,7 +401,12 @@ class SharedLayout(LocalStaging):
         if kind in ("report", "draft"):
             return self._board_dir(project_id, board) / "reports"
         if kind == "export":
-            check_owner(self, project_id)
+            try:
+                check_owner(self, project_id)
+                self._nothing_there()  # no listing of the root came first, as it does for a board
+            except EvidenceError as exc:
+                if exc.kind not in ("unreachable", "timeout") or exc.code:
+                    raise  # (a store that does not answer: its outbox takes the export)
             return self._namespace(project_id) / "exports"
         raise EvidenceError("invalid", f"unknown artifact kind: {kind!r}")
 
@@ -465,8 +488,6 @@ class SharedLayout(LocalStaging):
         try:
             if kind in evidence_index.KINDS:
                 return evidence_index.reconcile(self, kind, project_id, board, d, ctx)
-            if not self.io.is_dir(d):
-                return []
             if kind == "draft":
                 files = match_children(self.io, d, "*.draft.json")
             else:
@@ -783,7 +804,7 @@ class SharedLayout(LocalStaging):
         """What the trash holds, newest deletion first."""
         check_owner(self, project_id)
         try:
-            return evidence_trash.listing(self)
+            return evidence_trash.listing(self) or self._nothing_there()
         except OSError as exc:
             raise os_error(exc) from exc
 
@@ -810,6 +831,8 @@ class SharedLayout(LocalStaging):
         refuse_unanswered(self, filters)
         check_owner(self, project_id)
         found = evidence_shard_cache.shards(self, project_id, ctx)
+        if not found.records:
+            self._nothing_there()
         where = self.root if isinstance(self.root, Path) else self.io.identity
         return answer(where, found.records.values(), filters, limit)
 
@@ -822,7 +845,8 @@ class SharedLayout(LocalStaging):
         from . import evidence_shard_cache
 
         check_owner(self, project_id)
-        return choices_of(evidence_shard_cache.shards(self, project_id, ctx).records.values())
+        records = evidence_shard_cache.shards(self, project_id, ctx).records
+        return choices_of(records.values() if records else self._nothing_there())
 
     def search_readings(
         self, project_id: str, test: str, ctx: OpContext | None = None

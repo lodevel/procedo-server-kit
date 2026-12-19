@@ -174,11 +174,8 @@ class Filters:
                 return False
         board = project.boards[run.board_key]
         lot, details = board_values(board.entries)
-        if "lot" in names:
-            on_board = lot is not None and name_key(lot) == names["lot"]
-            recorded = obj["format_version"] < 2 and name_key(obj.get("lot") or "") == names["lot"]
-            recorded = recorded and not self.broken("E2.filters")
-            if not (on_board or recorded):
+        if "lot" in names and not self.broken("E2.filters"):
+            if lot is None or name_key(lot) != names["lot"]:
                 return False
         if self.field is not None:  # the name exactly, the value (a string) by case folding
             values = list((obj.get("extra") or {}).items()) + list(details.items())
@@ -213,6 +210,8 @@ class Filters:
                 if not bounded:
                     return True
                 value = measurement.get("value_num")
+                if value is None and self.broken("5.7.truth-text"):
+                    value = {"TRUE": 1, "FALSE": 0}.get(measurement.get("value_text"))
                 if value is None:
                     continue
                 if self.value_min is not None and value < self.value_min:

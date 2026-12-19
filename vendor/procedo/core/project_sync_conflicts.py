@@ -28,8 +28,8 @@ from .project_sync_plan import (
     unsafe,
 )
 from .project_sync_report import SyncReport
-from .project_sync_scan import local_now, local_path, server_now, server_stamp
-from .project_sync_transfer import fetch_part, land_part, record, send
+from .project_sync_scan import kept_here, local_now, local_path, server_now, server_stamp
+from .project_sync_transfer import checked, fetch_part, land_part, record, send
 from .project_sync_trash import into_server_trash, move_aside
 
 log = logging.getLogger(__name__)
@@ -95,10 +95,14 @@ MINE = "mine"
 THEIRS = "theirs"
 
 
-def answerable(rel: str) -> str:
+def answerable(rel: str, working_copy: Path) -> str:
     """Why *rel* may not be answered at all (``""`` when it may): a path the sync never
-    carries — evidence, the trash, one bench's files — or one it refuses."""
-    return exclusion(rel) or unsafe(rel)
+    carries — evidence, the trash, one bench's files —, one it refuses, or one that stays here."""
+    why = exclusion(rel) or unsafe(rel)
+    if why:
+        return why
+    here = local_now(working_copy, rel)
+    return kept_here(rel, local_path(working_copy, rel), here.size) if here is not None else ""
 
 
 def resolve_one(
@@ -157,7 +161,8 @@ def resolve_one(
             send(tree, src, remote, rel, origin, writer)
             return "", UPLOAD
         part = remote.with_name(f"{remote.name}.{writer}.part")
-        tree.put_file(src, part, writer, verify=True)  # the kept copy is on the server first
+        with checked(src, rel) as file:
+            tree.put_file(file, part, writer, verify=True)  # the kept copy is there first
         why = into_server_trash(tree, base, rel, grave_of)
         if why:
             with suppress(OSError, EvidenceError):

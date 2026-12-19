@@ -32,15 +32,15 @@ from pathlib import Path
 from typing import Any
 
 from . import atomic_write, evidence_draft, evidence_trash, utc_time
-from .evidence_api_cache import RECORD_BYTES
 from .evidence_api_http import ApiError, ApiWire, Part, json_bytes, version
 from .evidence_api_run import mimetype, run_object
 from .evidence_board import board_of
 from .evidence_index import info_of_report
 from .evidence_store import DELETED, RESULT_FILE, EvidenceError
-from .evidence_store_fs import _read_json
+from .evidence_store_fs import read_json_file
 from .evidence_store_fs_shared import _staged_manifest
 from .evidence_tree import safe_relative
+from .report_export import RECORD_BYTES
 
 #: The Run a push first built, its bytes kept beside the staged run until the push lands.
 RUN_JSON = ".api-run.json"
@@ -103,7 +103,7 @@ def push_run(api: ApiWire, seen: Seen, e: dict, payload: Path, store_id: int) ->
         raise EvidenceError("corrupt", f"{run_id}: the outbox payload carries no matching manifest")
     kept = payload / RUN_JSON
     if not kept.is_file():
-        record = _read_json(payload / RESULT_FILE) if m.get("complete") else None
+        record = read_json_file(payload / RESULT_FILE) if m.get("complete") else None
         built = run_object(project, e["serial"], m, record, store_id)
         atomic_write.write_bytes(kept, json_bytes(built))
     sent = kept.read_bytes()

@@ -35,12 +35,22 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from typing import Any
 
-from . import server_log
-from .evidence_store import Absent, AuthRequired, EvidenceError
+from . import evidence_signed_in, server_log
+from .evidence_store import (
+    Absent,
+    AuthRequired,
+    EvidenceError,
+    StorageFailure,
+    contradiction,
+    signed,
+)
+from .log_redact import hide
+from .server_certificate import UNTRUSTED_CODES, verified_context
+from .sign_in_protection import Protection
 
 log = logging.getLogger(__name__)
 
@@ -171,6 +181,14 @@ class FtpsEndpoint:
         host = f"[{self.host}]" if ":" in self.host else self.host
         return f"ftps://{host}:{self.port}"
 
+    @property
+    def protection(self) -> Protection:
+        return Protection(plain=self.insecure or not self.tls, ca_bundle=self.ca_bundle.strip())
+
+    def over(self, saved: Protection) -> FtpsEndpoint:
+        """This server over the connection its sign-in was *saved* for."""
+        return replace(self, tls=not saved.plain, insecure=saved.plain, ca_bundle=saved.ca_bundle)
+
 
 Credentials = Callable[[str], tuple[str, str]]  # credential key -> (user, password)
 
@@ -180,7 +198,24 @@ Credentials = Callable[[str], tuple[str, str]]  # credential key -> (user, passw
 # ---------------------------------------------------------------------------
 
 
-class _SessionReusingFTP_TLS(ftplib.FTP_TLS):  # noqa: N801  (mirrors ftplib's own name)
+class _Ftp(ftplib.FTP):
+    """``ftplib.FTP`` whose refusals never repeat the password: a server may put it in one."""
+
+    secret = ""  # the password of this connection, set before it is sent
+
+    def getresp(self) -> str:
+        """Every reply comes in here; a refusal is raised again without the password, its code as
+        it was (it is what is decided on)."""
+        try:
+            return super().getresp()
+        except ftplib.Error as exc:
+            said = str(exc)
+            code = said[:3] if said[:3].isdigit() else ""
+            refusal = type(exc)(code + hide(said[len(code) :], self.secret))
+        raise refusal  # out of the except: nothing keeps the server's own sentence
+
+
+class _SessionReusingFTP_TLS(_Ftp, ftplib.FTP_TLS):  # noqa: N801  (mirrors ftplib's own name)
     """``FTP_TLS`` whose data connections resume the control connection's TLS session.
 
     CPython wraps the data socket with no ``session=``, so every transfer performs a
@@ -203,41 +238,59 @@ class _SessionReusingFTP_TLS(ftplib.FTP_TLS):  # noqa: N801  (mirrors ftplib's o
         return conn, size
 
 
-def _context(endpoint: FtpsEndpoint) -> ssl.SSLContext:
-    """A verified context: hostname checked, certificate required, optional CA bundle."""
-    ctx = ssl.create_default_context(cafile=endpoint.ca_bundle or None)
-    ctx.check_hostname = True
-    ctx.verify_mode = ssl.CERT_REQUIRED
-    return ctx
+def _encrypt(client: ftplib.FTP_TLS, endpoint: FtpsEndpoint) -> None:
+    """Encrypt the connection before the sign-in. The two refusals this PC's settings can answer
+    are said in words: a certificate it does not trust, a server without TLS."""
+    page = "in Settings ▸ Server and click Save sign-in"
+    try:
+        client.auth()
+    except ssl.SSLCertVerificationError as exc:
+        if exc.verify_code not in UNTRUSTED_CODES:
+            raise
+        raise StorageFailure(
+            "denied",
+            "tls_untrusted",
+            f"The certificate of {endpoint.host} is not trusted by this PC. Give the server's CA "
+            f"bundle {page}.",
+            str(exc),
+        ) from exc
+    except ftplib.error_perm as exc:
+        raise StorageFailure(
+            "unreachable",
+            "tls_off",
+            f"{endpoint.host} does not offer an encrypted connection (TLS), so nothing was sent. "
+            f"Ask its administrator to turn TLS on, or choose plain FTP {page}.",
+            str(exc),
+        ) from exc
 
 
 @server_log.connecting("FTPS", lambda endpoint, *_args, **_kw: endpoint.identity)
 def connect(endpoint: FtpsEndpoint, credentials: Credentials | None) -> ftplib.FTP:
     """One logged-in connection with ``PROT P`` set (or plain FTP when ``insecure``)."""
-    user, password = ("", "")
-    if credentials is not None:
-        user, password = credentials(endpoint.credential_key)
-    user = user or endpoint.user
+    user, password, endpoint = signed(credentials, endpoint)
     if endpoint.insecure and endpoint.tls:
-        raise EvidenceError(
-            "invalid",
+        raise contradiction(
             "'insecure' (plain FTP) and TLS are both on, which cannot both be true: "
             "turn TLS off to accept sending the password and all evidence in clear, or "
-            "clear 'insecure' to keep the connection encrypted",
+            "clear 'insecure' to keep the connection encrypted"
         )
-    if not endpoint.tls or endpoint.insecure:
-        if not endpoint.insecure:
-            raise EvidenceError(
-                "invalid",
-                "TLS is off but 'insecure' is not set: plain FTP sends the password and "
-                "all evidence in clear, and must be asked for explicitly",
-            )
-        client: ftplib.FTP = ftplib.FTP(timeout=endpoint.timeout_s)
+    if not endpoint.tls and not endpoint.insecure:
+        raise contradiction(
+            "TLS is off but 'insecure' is not set: plain FTP sends the password and "
+            "all evidence in clear, and must be asked for explicitly"
+        )
+    user = user or endpoint.user
+    if endpoint.insecure:
+        client: _Ftp = _Ftp(timeout=endpoint.timeout_s)
+        client.secret = password
         client.connect(endpoint.host, endpoint.port, timeout=endpoint.timeout_s)
         client.login(user, password)
     else:
-        tls = _SessionReusingFTP_TLS(context=_context(endpoint), timeout=endpoint.timeout_s)
+        context = verified_context(endpoint.ca_bundle)  # hostname checked, certificate required
+        tls = _SessionReusingFTP_TLS(context=context, timeout=endpoint.timeout_s)
+        tls.secret = password
         tls.connect(endpoint.host, endpoint.port, timeout=endpoint.timeout_s)
+        _encrypt(tls, endpoint)
         tls.login(user, password)
         tls.prot_p()  # the DATA channel is encrypted too, not just the login
         client = tls
@@ -268,6 +321,7 @@ class ConnectionPool:
         self._generation = 0  # closing retires leases started in earlier generations
         self._leased: dict[ftplib.FTP, int] = {}
         self._lock = threading.Lock()
+        evidence_signed_in.opened(endpoint.credential_key, self)
 
     def acquire(self) -> ftplib.FTP:
         """A parked connection, PROVED alive, else a fresh one.
@@ -314,13 +368,17 @@ class ConnectionPool:
         """Close parked connections and retire outstanding leases when they return.
 
         A later acquisition may reconnect, but a lease started before this call must
-        never repopulate the idle pool after a dialog or project has detached.
+        never repopulate the idle pool after a dialog or project has detached. The parked
+        sockets are closed without the ``QUIT`` exchange: a half-open connection would hold
+        the worker closing it (``evidence_service.close_off_gui``) for the whole timeout
+        waiting for the reply; the server ends the session itself.
         """
         with self._lock:
             self._generation += 1
             idle, self._idle = self._idle, []
         for _parked, conn in idle:
-            _shut(conn)
+            with suppress(Exception):
+                conn.close()
 
 
 def _alive(conn: ftplib.FTP) -> bool:

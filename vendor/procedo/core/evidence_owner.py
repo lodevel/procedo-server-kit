@@ -14,6 +14,9 @@ records the FULL ``project_id`` instead, and:
   (``requires_marker``), which writes only into a folder whose marker conclusively
   names the project: one an upload was queued for that says nothing now may have been
   left by a Move;
+* a folder that was lost and answers again (``SharedLayout.to_prove``) is neither adopted nor
+  trusted where this store had seen the project's marker: only that marker opens it. One that
+  had none yet (a new base path on a server) still has none;
 * only a marker read that CONCLUDES decides anything (:func:`marker_owner`), and a
   read-time proof never authorises a write: :func:`mark_owner` re-reads.
 
@@ -32,7 +35,7 @@ import json
 import logging
 from pathlib import PurePath
 
-from .evidence_store import EvidenceError
+from .evidence_store import UNPROVED, EvidenceError
 from .evidence_store_fs import os_error
 from .evidence_tree import TreeIO
 
@@ -130,6 +133,7 @@ def check_owner(store, project_id: str) -> None:
         raise EvidenceError("invalid", "the shared layout needs a project_id")
     if project_id in store._owned:
         return
+    loss = store._loss
     owner = marker_owner(store.io, store.root)
     if owner and owner != project_id:
         raise EvidenceError(FOREIGN, foreign_folder(store.root, owner, project_id))
@@ -137,13 +141,35 @@ def check_owner(store, project_id: str) -> None:
         raise EvidenceError(
             "not_found", f"{store.root} does not say it holds project {project_id}'s evidence"
         )
-    if owner is None:
-        return  # inconclusive: claim nothing, refuse nothing, ask again next time
+    if store.to_prove and project_id in store._marked and owner != project_id:
+        store._nothing_there()  # still not there, or not answering: it says so itself
+        mark = "has no mark" if owner == "" else "has a mark that cannot be read"
+        raise EvidenceError(
+            "unreachable",
+            f"{store.root} {mark} ({MARKER}), so it may not be this project's results folder",
+            code=UNPROVED,
+        )
+    if owner is None or (not owner and not store.io.is_dir(store.io.root)):
+        return  # inconclusive, or no folder at all: claim nothing, refuse nothing, ask again
     store._owned.add(project_id)
+    store.to_prove = False
     if owner:
         # It already names US: there is nothing to write, ever. Recording that here is
         # what keeps a write from re-reading a marker this store has already read.
         store._marked.add(project_id)
+    if store._loss is not loss:  # lost meanwhile: the marker read is the one before
+        store.prove_again()
+        check_owner(store, project_id)
+
+
+def contact_lost(store, exc: EvidenceError | OSError) -> bool:
+    """Whether a push to *store* ended because it stopped answering: another project's folder
+    may answer next (``SharedLayout.prove_again``)."""
+    kind = exc.kind if isinstance(exc, EvidenceError) else os_error(exc).kind
+    if kind in ("unreachable", "timeout"):
+        store.prove_again()
+        return True
+    return False
 
 
 def mark_owner(store, project_id: str) -> None:

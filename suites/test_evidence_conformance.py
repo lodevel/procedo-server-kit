@@ -30,8 +30,10 @@ when the store took each, the generations, the trash with its reasons.
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
+import math
 import os
 import re
 import shutil
@@ -40,18 +42,36 @@ import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import local_zone
+import png_chunks
 import pytest
+from report_upload_race import (
+    AS_IT_RAN,
+    PICTURE,
+    leave_behind,
+    pending_draft,
+    shown,
+    upload_after,
+)
 from test_evidence_board_layout import AX_B, AX_C, BARE, PID, T12, WHY, folder_backend
 
 from procedo.core import (
     evidence_draft,
     evidence_local_staging,
     evidence_outbox,
+    evidence_remote_cache,
     evidence_store_fs_shared,
+    outbox_reads,
+    record_json,
+    run_pictures,
+    run_png,
+    run_reads,
+    run_record,
+    run_texts,
     utc_time,
 )
 from procedo.core.annotation_entries import (
@@ -82,9 +102,12 @@ from procedo.core.evidence_store import (
     ArtifactInfo,
     EvidenceError,
     EvidenceKey,
+    OpContext,
 )
 from procedo.core.evidence_trash import RETENTION_DAYS, Deletion
-from procedo.core.report_export import sidecar_bytes, text_file_bytes
+from procedo.core.report_export import report_bytes, sidecar_bytes, text_file_bytes
+from procedo.core.result_annotations import load_result_metadata
+from procedo.core.run_reads import report_test_data
 from procedo.core.testing import saved_record
 
 BACKENDS = ("folder", "ftps", "sftp", "db", "api")
@@ -120,10 +143,13 @@ class Storage:
     """One storage under test. :meth:`open` opens this project's store on it as a bench does,
     its project copy holding :data:`TESTS` the first time; every action a case calls on a store
     it opened is noted in ``called`` (an action the store calls on itself is not: the case did
-    not call it)."""
+    not call it). ``indexed``: the readings the storage indexes for a run, read beside the
+    interface (the database's rows, the server's Run): ``indexed(run_id) -> {name: (value_num,
+    value_text)}``; ``None`` for a storage that indexes no reading."""
 
     name: str
     opener: Callable[..., Any]
+    indexed: Callable[[str], dict[str, tuple[Any, Any]]] | None = None
     called: set[str] = field(default_factory=set)
     _depth: int = 0
 
@@ -429,6 +455,235 @@ def runs_complete_and_incomplete_read_back_with_their_files(s: Storage, monkeypa
         assert _kind(reader.read_run, PID, key, TID1, ABSENT) == "not_found"
         assert reader.read_run_annotation(PID, key, TID1, ABSENT) is None
     assert reader.list_runs(PID, AX_C, TID1) == []  # the other board of the same serial
+
+
+#: What the upload's delete of this PC's copy leaves behind when a file of it is held open
+#: (``report_upload_race.leave_behind``): a picture gone; the copy and its manifest gone; the
+#: manifest and a part of the copy gone. ``None``: the upload lands right after the record read.
+_LEFT = (
+    None,
+    ("definition", "manifest.json", "results.json"),
+    ("results.json", "scope.png"),
+    ("definition/test.py", "results.json"),
+)
+
+
+@conformance("stage", "commit_run", "read_run_annotation")
+def a_run_uploaded_while_a_report_reads_it_is_read_where_it_is_now(s: Storage, monkeypatch) -> None:
+    """A run waiting in this PC's outbox, on a draft, its record attaching a picture, is uploaded
+    while a report made from the snapshot taken before reads it: right after its record, or the
+    delete of this PC's copy leaving a part behind (:data:`_LEFT`). The report gets what the run
+    ran and its picture, no file missing, nothing "not read": the store's copy of the same run
+    (``outbox_reads.read_where_it_is``), on every storage. The database's push moves this PC's
+    copy into its cache whole; a file held open makes that move fail (``DbCache.adopt_run``
+    answers False), the delete leaves the part, and the run is fetched from the database."""
+    store = s.open()
+    for left in _LEFT:
+        with pytest.MonkeyPatch.context() as upload:
+            proc = pending_draft(store, PID, AX_B, "T1", TID1)
+            if left is None:
+                upload_after(upload, store, "_console_log")
+            else:
+                if s.name == "db":
+                    from procedo.core.evidence_db_cache import DbCache
+
+                    upload.setattr(DbCache, "adopt_run", lambda *_args: False)
+                leave_behind(upload, left)
+                _pushed(store, 1)
+                payload = proc.result_path.parent
+                assert all((payload / part).exists() for part in left), left  # really left
+            rows, reads = report_test_data(store, [proc], _project(store), OpContext())
+        assert store.pending_items(PID) == []
+        assert shown(store, proc, rows, reads) == AS_IT_RAN, left
+
+
+@conformance("stage", "commit_run", "add_run_annotation_entries", "read_run_annotation")
+def a_report_from_what_was_read_ahead_is_the_report_read_now(s: Storage, monkeypatch) -> None:
+    """What the read ahead keeps of a run (``run_texts``: its record, console log, files missing
+    and what it ran) gives a report the rows a read from the storage gives, and the run's
+    annotation as it is now: a comment saved after the read ahead shows (a run never changes,
+    its annotation does). The annotation the read ahead read is kept beside the run as the
+    storage held it, for its page to show at once (round W2-CP), then as last read — on every
+    storage."""
+    store = s.open()
+    proc = pending_draft(store, PID, AX_B, "T1", TID1)
+    _pushed(store, 1)
+    key = proc.result_key
+    proc.result_path = outbox_reads.local_path(store, key)  # where the storage keeps it now
+    alice = make_entry(OVERRIDE, TEST, "PASS", None, "alice", M1)
+    store.add_run_annotation_entries(PID, AX_B, TID1, key.run_id, [alice])
+    root, texts, at = _project(store), run_texts.RunTexts(), run_texts.slot(store, key)
+    run_reads.read_run(store, proc.result_path, key, root, "T1", texts=texts)  # as read ahead
+    assert texts.has(at) and texts.annotation(at) == load_result_metadata(store, key)
+    assert texts.annotation(at)["verdict_overrides"]["test"]["value"] == "PASS"
+    note = make_entry(COMMENT, TEST, "re-probed on the right pad", None, "bob", M2)
+    store.add_run_annotation_entries(PID, AX_B, TID1, key.run_id, [note])
+    fresh, read_now = report_test_data(store, [proc], root, OpContext())
+    rows, reads = report_test_data(store, [proc], root, OpContext(), texts=texts)
+    assert rows == fresh and rows[0]["as_ran"]
+    assert reads[0].meta == read_now[0].meta
+    assert [e["by"] for e in reads[0].meta["entries"]] == ["alice", "bob"]
+    assert texts.annotation(at) == read_now[0].meta  # kept as last read
+
+
+@conformance("stage", "commit_run", "read_run_annotation")
+def a_runs_pictures_its_cache_let_go_are_fetched_again(s: Storage, monkeypatch) -> None:
+    """This PC's cache lets go of a run read already (its ceiling prunes the entries used longest
+    ago): the run's page and its report read its picture again by the run's key — never "File
+    missing" for a picture the storage holds — on every storage."""
+    store = s.open()
+    proc = pending_draft(store, PID, AX_B, "T1", TID1)
+    _pushed(store, 1)
+    key = proc.result_key
+    proc.result_path = outbox_reads.local_path(store, key)
+    rows, _ = report_test_data(store, [proc], _project(store), OpContext())
+    folder = Path(rows[0]["_result_dir"])
+    cache = getattr(store, "cache_dir", None)
+    if cache is not None:  # a server store's run: its entry goes
+        evidence_remote_cache.prune(Path(cache), ceiling=0)
+        assert not folder.is_dir()
+    record = rows[0]["result"]
+    page = run_pictures.for_page(store, key, folder, record, 1)
+    evidence_remote_cache.release(page.held)
+    assert page.missing == {} and page.sources["scope.png"].startswith("file:///")
+    read = partial(outbox_reads.read_file, store, keys=[key])
+    if cache is not None:
+        evidence_remote_cache.prune(Path(cache), ceiling=0)
+    with run_pictures.reading(store, rows, read) as picture:
+        assert picture(folder / "scope.png") == PICTURE
+
+
+def _raw_png(width: int, height: int) -> bytes:
+    """A dark screen with a trace across it, written uncompressed as some instruments write their
+    screenshots (``png_chunks``: no Pillow, which the server kit running this case ships not)."""
+    rows = bytearray()
+    for y in range(height):
+        row = bytearray(3 * width)
+        at = 3 * (y * width // height)
+        row[at : at + 3] = b"\xff\xdc\x00"
+        rows += b"\x00" + row  # each row unfiltered
+    return png_chunks.raw_rgb(width, height, bytes(rows))
+
+
+@conformance("write_run", "stage", "commit_run", "read_run")
+def a_raw_png_is_stored_compressed_once_and_reads_back_as_stored(s: Storage, monkeypatch) -> None:
+    """Owner 2026-11-26: a run's PNG pictures written uncompressed (as some instruments write
+    their screenshots), saved by a bench (``write_run``) or by a test script (stage, then commit),
+    are stored compressed without loss (``run_png``): a second bench reads back ONE file per
+    picture under its own name, as ``run_png`` compressed it (the same pixels: ``test_run_png``),
+    and the record whose sha1 is the stored file's — what the store took is what it gives back,
+    on every storage."""
+    store = s.open()
+    scope, rise = _raw_png(320, 200), _raw_png(80, 60)
+    raw = {"scope.png": scope, "plots/rise.png": rise}
+    stored = {name: run_png.compressed(data) for name, data in raw.items()}
+    attachments = {
+        name: {"mimetype": "image/png", "sha1": hashlib.sha1(data).hexdigest(), "file": name}
+        for name, data in raw.items()
+    }
+    phase = {"name": "S1", "outcome": "PASS", "attachments": attachments}
+    record = {**_record(AX_B), "phases": [phase]}
+    files = {"results.json": json.dumps(record), **raw}
+    runs = [store.write_run(PID, AX_B, TID1, _manifest(AX_B), files)]
+    staged = store.stage(EvidenceKey(PID, AX_B, "run", TID1, CURRENT_RUN))
+    for name, data in files.items():
+        path = staged.path.joinpath(*name.split("/"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data.encode() if isinstance(data, str) else data)
+    runs.append(store.commit_run(staged, _manifest(AX_B)))
+    _pushed(store, 2)
+
+    reader = s.open(M2)
+    sha1 = {name: hashlib.sha1(data).hexdigest() for name, data in stored.items()}
+    for run in runs:
+        assert reader.read_run(PID, AX_B, TID1, run.run_id) == run_record.with_sha1(record, sha1)
+        folder = Path(reader.local_path(EvidenceKey(PID, AX_B, "run", TID1, run.run_id)))
+        pictures = sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*.png*"))
+        assert pictures == sorted(raw)  # one file per picture, under its own name
+        for name, data in stored.items():
+            assert (folder / name).read_bytes() == data, name
+            assert len(data) < len(raw[name])
+
+
+@conformance("write_run", "list_runs", "read_run", "write_artifact", "read_artifact")
+def a_record_holding_floats_json_cannot_hold_reads_back_as_written(s: Storage, monkeypatch) -> None:
+    """A run's record holding a NaN reading, a trace with NaN and infinite points (``results.json``'s
+    bare ``NaN`` / ``Infinity`` tokens, which PostgreSQL refuses) and a text reading ``"NaN"``, and the
+    board's report embedding it (in the bytes ``run_report`` writes: ``report_bytes``; its
+    ``template`` with where it came from, ``source``), read back
+    as written on a second bench: each float a float again, the text a text. The run is read
+    alone and as a history reads it (``list_runs``, then ``read_run`` in one operation); the
+    report's record byte for byte on this OS, its unit ``µA`` and its operator José too (written
+    as the app writes them, on every storage)."""
+    store = s.open()
+    trace = [[0, 0.5], [1, math.nan], [2, math.inf], [3, -math.inf]]
+    readings = {"Vin": math.nan, "trace": trace, "status": "NaN"}
+    phase = {"name": "Step 1", "outcome": "FAIL", "measurements": {
+        name: {"name": name, "outcome": "FAIL", "measured_value": value, "units": "µA"}
+        for name, value in readings.items()}}
+    sent = {key: {**_record(key), "phases": [phase]} for key in BOARDS}
+    runs = {key: store.write_run(PID, key, TID1, _manifest(key), {"results.json": json.dumps(record)})
+            for key, record in sent.items()}  # fmt: skip
+    meta = {"generated": "2026-09-21T09:14:41Z", "scenario": "s", "operator": "José", "overall_verdict": "FAIL"}
+    template = {"package_id": "builtin_html_report", "version": "1.0.0", "title": "HTML report", "source": "procedo"}
+    reports = {key: {"metadata": meta, "template": template, "tests": [{"name": "T1", "result": record}]}
+               for key, record in sent.items()}  # fmt: skip
+    row = ArtifactInfo("r.html", meta["generated"], "s", "José", "FAIL", "", ("T1",))
+    pages = {key: report_bytes(f"<html>{key}</html>", report) for key, report in reports.items()}
+    for key, (page, sidecar) in pages.items():
+        store.write_artifact("report", PID, key, "r.html", page, row, sidecar=sidecar)
+    _pushed(store, 2 * len(BOARDS))
+
+    def same(read: object, written: object) -> bool:  # NaN != NaN: compared as text
+        return json.dumps(read, sort_keys=True) == json.dumps(written, sort_keys=True)
+
+    reader = s.open(M2)
+    for key, record in sent.items():
+        assert same(reader.read_run(PID, key, TID1, runs[key].run_id), record)
+        ctx = OpContext()
+        assert reader.list_runs(PID, key, TID1, ctx=ctx) == [runs[key]]
+        assert same(reader.read_run(PID, key, TID1, runs[key].run_id, ctx=ctx), record)
+        page, sidecar = pages[key]
+        assert _page(reader, "report", key, "r.html") in (page, None)
+        assert _sidecar(reader, "report", key, "r.html") == sidecar
+        assert same(record_json.loads(sidecar), reports[key])
+
+
+#: Readings no number indexes: two truths, a list and a table (a dimensioned value).
+UNNUMBERED = {"Ok": True, "Bad": False, "trace": [[0, 0.5], [1, 0.75]], "table": {"x": [1, 2]}}
+
+
+@conformance("write_run", "read_run", "search", rules=("5.7.truth-text",))
+def a_truth_is_indexed_as_its_text_and_a_list_or_a_table_nowhere(s: Storage, monkeypatch) -> None:
+    """A run recording two truths, a list and a table reads back as written on every storage.
+    Where readings are indexed (the database, the web server), a truth is indexed as the text
+    ``TRUE`` or ``FALSE`` and never as a number, so a search finds it by its name and never by a
+    bound; a list or a table is indexed nowhere (owner 2026-11-18, data_format.md §4.7). A
+    folder, FTPS and SFTP index no reading: a search by one is refused."""
+    store = s.open()
+    phase = {"name": "Step 1", "outcome": "PASS", "measurements": {
+        name: {"name": name, "outcome": "PASS", "measured_value": value}
+        for name, value in UNNUMBERED.items()}}  # fmt: skip
+    record = {**_record(AX_B), "phases": [phase]}
+    run = store.write_run(PID, AX_B, TID1, _manifest(AX_B), {"results.json": json.dumps(record)})
+    _pushed(store, 1)
+    reader = s.open(M2)
+    assert reader.read_run(PID, AX_B, TID1, run.run_id) == record
+    if "measured" not in reader.SEARCH_RUN_FILTERS:
+        assert s.indexed is None
+        by_name = Filters.of(measured=Measured("ok"), test="T1")
+        assert _kind(reader.search, PID, by_name) == "invalid"
+        return
+    assert s.indexed is not None and s.indexed(run.run_id) == {
+        "Ok": (None, "TRUE"), "Bad": (None, "FALSE"), "trace": (None, None), "table": (None, None),
+    }  # fmt: skip
+
+    def found(measured: Measured) -> list[str]:
+        return [row.name for row in reader.search(PID, Filters.of(measured=measured, test="T1"))]
+
+    assert found(Measured("ok")) == found(Measured("BAD")) == [run.run_id]  # by its name
+    for low, high in ((0, 1), (1, 1), (0, 0), (None, 1), (0, None)):
+        assert found(Measured("ok", low, high)) == found(Measured("bad", low, high)) == []
 
 
 @conformance(
@@ -1486,7 +1741,16 @@ def _db_storage(request, tmp_path: Path) -> Storage:
             cache_dir=tmp_path / f"cache-{machine}",
         )
 
-    return Storage("db", opener)
+    def indexed(run_id: str) -> dict[str, tuple[Any, Any]]:
+        rows = admin.run(
+            """SELECT name, value_num, value_text FROM procedo.measurement
+               WHERE project_id = :p AND run_id = :r""",
+            p=PID,
+            r=run_id,
+        )
+        return {name: (number, text) for name, number, text in rows}
+
+    return Storage("db", opener, indexed)
 
 
 @pytest.fixture

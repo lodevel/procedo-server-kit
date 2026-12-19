@@ -54,14 +54,18 @@ from . import (
     server_certificate,
 )
 from .evidence_config import StoreType
+from .evidence_db_backend import DatabaseBackend  # its name only: never the database's code
 from .evidence_store import (
     REGISTRY,
     EvidenceError,
     credential_key,
+    endpoint_identity,
     endpoint_params,
     is_server_backend,
 )
 from .project_location import FOLDER_TYPE, LocationType
+from .server_offer import WEB_SERVER
+from .web_address import ADDRESSES, address_only, made_safer
 
 if TYPE_CHECKING:
     from .project_origin import Origin
@@ -126,12 +130,10 @@ def has_folder(backend: str) -> bool:
 
 def servers() -> list[Server]:
     """Every server this PC uses, in the order Settings ▸ Server lists them."""
-    data = app_settings.load_app_settings()
-    raw = data.get(SECTION)
     found = []
-    for entry in raw if isinstance(raw, list) else []:
+    for entry in app_settings.typed(SECTION, list, []):
         if isinstance(entry, dict) and entry.get("name") and entry.get("backend"):
-            spec = {key: copy.deepcopy(value) for key, value in entry.items() if key != "name"}
+            spec = {key: value for key, value in entry.items() if key != "name"}  # a copy
             found.append(Server(str(entry["name"]), spec))
     return found
 
@@ -145,7 +147,6 @@ def set_servers(found: list[Server]) -> None:
         raise EvidenceError("invalid", problem)
     stored = [{"name": server.name.strip(), **copy.deepcopy(server.spec)} for server in found]
     app_settings.update_app_settings(lambda data: data.update({SECTION: stored}))
-    server_certificate.remember(found)  # the connections of this process follow at once
 
 
 def same_server_problem(found: list[Server]) -> tuple[int, str]:
@@ -154,7 +155,7 @@ def same_server_problem(found: list[Server]) -> tuple[int, str]:
     this PC's choices for it (Accept any certificate), are one. ``(-1, "")``: none."""
     seen: dict[tuple[str, str], str] = {}
     for row, server in enumerate(found):
-        key = credential_key(server.spec) if not has_folder(server.backend) else ""
+        key = endpoint_identity(server.spec) if not has_folder(server.backend) else ""
         if not key:
             continue
         first = seen.setdefault((server.backend, key), server.name.strip())
@@ -303,7 +304,8 @@ def address_text(spec: dict[str, Any]) -> str:
     """The address alone — the declared params that make it up joined with ``:`` (a
     host and a port; a bare base URL is the one part on its own), or as the backend spells
     its address when it declares how (``ADDRESS``, its params by name, an unset one its
-    declared default: a database's ``host:port/database``)."""
+    declared default: a database's ``host:port/database``). A secret typed in a web address
+    is never part of it."""
     backend = spec.get("backend", "")
     shape = getattr(REGISTRY.get(backend), "ADDRESS", "")
     if shape:
@@ -313,11 +315,12 @@ def address_text(spec: dict[str, Any]) -> str:
             for key in address_params(backend)
         }
         return shape.format(**values)
-    return ":".join(
-        str(evidence_config.param_value(spec, key))
+    values = {
+        key: str(evidence_config.param_value(spec, key))
         for key in address_params(spec.get("backend", ""))
         if evidence_config.param_value(spec, key) not in (None, "")
-    )
+    }
+    return ":".join(address_only(v) if k in ADDRESSES else v for k, v in values.items())
 
 
 def address_label(spec: dict[str, Any]) -> str:
@@ -388,11 +391,15 @@ SETTINGS_APP = "Procedo Bench"
 
 def in_settings_app(text: str) -> str:
     """*text* as an app without machine settings of its own (Procedo Studio) says it: every
-    ``Settings ▸ Server`` or ``Settings ▸ Database`` names the app that keeps them, and a
-    rejected certificate's "what to do" says where its settings are
+    ``Settings ▸ Server`` or ``Settings ▸ Database``, and ``Re-point Project…``, names the app
+    that has them (once), and a rejected certificate's "what to do" says where its settings are
     (:func:`server_certificate.in_settings_app`)."""
     text = server_certificate.in_settings_app(text)
-    return re.sub(r"Settings ▸ (Server|Database)", rf"Settings ▸ \1 (in {SETTINGS_APP})", text)
+    return re.sub(
+        r"(Settings ▸ (?:Server|Database)|Project ▸ Re-point Project…)(?! \(in )",
+        rf"\1 (in {SETTINGS_APP})",
+        text,
+    )
 
 
 def certificate_line(name: str, err: object) -> str:
@@ -421,6 +428,19 @@ def name_of(backend: str, key: str) -> str:
     return ""
 
 
+def other_address_note(named: str) -> str:
+    """What to do for a project naming an http address (*named*) when this PC's
+    server of that host and path is an https one (``""``: it is not): sign-ins are kept by address."""
+    for server in servers():
+        address = address_text(server.spec) if server.backend == WEB_SERVER else ""
+        if made_safer(named, address):
+            return (
+                f" This PC's server {server.name} is at {address}: to use it for this project, "
+                "choose Project ▸ Re-point Project…"
+            )
+    return ""
+
+
 def sign_in_kept_note(page: str = "Server") -> str:
     """What an app without machine settings says where a sign-in is saved (*page*: the
     Settings page that keeps it, ``Server`` or ``Database``)."""
@@ -441,6 +461,9 @@ def not_offered_note(spec: dict[str, Any]) -> str:
         )
     if not servers():
         return unconfigured_note()
+    fix = other_address_note(address_text(spec))
+    if fix:
+        return f"{address_text(spec)} is not one of this PC's servers.{fix}"
     return f"{address_label(spec)} is not one of this PC's servers — add it in Settings ▸ Server."
 
 
@@ -455,9 +478,7 @@ def matches_origin(origin: Origin | None) -> bool:
     reads off (owner's rule: never silently switched)."""
     if origin is None or not getattr(origin, "backend", ""):
         return True
-    from .evidence_store_db import DatabaseStore
-
-    if origin.backend == DatabaseStore.ID:
+    if origin.backend == DatabaseBackend.ID:
         return _matches_database(origin)
     if origin.backend not in {t.kind for t in available_types()}:
         return True  # not a server backend at all: nothing of Settings' to compare
@@ -476,7 +497,6 @@ def _matches_database(origin: Origin) -> bool:
     (``postgresql://host:port/dbname``), the key its sign-in is filed under. Settings ▸ Server
     never lists the database, so its servers are not asked."""
     from . import evidence_db_settings
-    from .evidence_store_db import DatabaseStore
 
     here = evidence_db_settings.load().identity
-    return bool(here) and DatabaseStore.endpoint_identity({"params": origin.params}) == here
+    return bool(here) and DatabaseBackend.endpoint_identity(origin.entry()) == here

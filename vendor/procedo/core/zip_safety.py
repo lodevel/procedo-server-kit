@@ -20,12 +20,30 @@ is, how many members it holds, how far a member inflates. The project zip uses i
 
 from __future__ import annotations
 
+import lzma
+import os
+import shutil
 import stat
 import zipfile
+import zlib
 from collections.abc import Iterable
 from pathlib import Path
 
 from .paths import is_safe_name
+
+#: What reading a damaged or unreadable archive raises: not a zip or a bad CRC
+#: (``BadZipFile``), damaged deflate or LZMA data (``zlib.error``, ``lzma.LZMAError``), a cut
+#: file (``EOFError``), a password (``RuntimeError``), a compression zipfile does not read
+#: (``NotImplementedError``). Damaged bzip2 data raises ``OSError``, which every caller says
+#: already.
+READ_ERRORS = (
+    zipfile.BadZipFile,
+    zlib.error,
+    lzma.LZMAError,
+    EOFError,
+    RuntimeError,
+    NotImplementedError,
+)
 
 
 def _member_path(member: zipfile.ZipInfo) -> str:
@@ -36,12 +54,13 @@ def _member_path(member: zipfile.ZipInfo) -> str:
 
 def check_archive(zf: zipfile.ZipFile, target: Path | None = None) -> None:
     """Raise ``ValueError`` unless every member of *zf* is safe to extract — into
-    *target* when given (each member must resolve inside it)."""
-    root = Path(target).resolve() if target is not None else None
+    *target* when given (each member must resolve inside it: resolved as ``Path.resolve``
+    does, with no stat of the member's path, which the extraction then makes)."""
+    root = Path(os.path.realpath(target)) if target is not None else None
     names = _Names()
     for member in zf.infolist():
         name = _member_path(member)
-        if root is not None and not (root / name).resolve().is_relative_to(root):
+        if root is not None and not Path(os.path.realpath(root / name)).is_relative_to(root):
             raise ValueError(f"Zip entry escapes target dir: {member.filename!r}")
         mode = member.external_attr >> 16
         if stat.S_ISLNK(mode):
@@ -85,13 +104,23 @@ class _Names:
 
 
 def safe_extract(zf: zipfile.ZipFile, target: Path) -> None:
-    """Extract every member of *zf* into *target* after :func:`check_archive` passed —
-    each under its checked name, so ``a\\b`` lands as ``a/b`` on every OS."""
+    """Extract every member of *zf* into *target* (a folder there) after :func:`check_archive`
+    passed — each under its checked name, so ``a\\b`` lands as ``a/b`` on every OS. Each
+    folder is made once, with no look at whether it is there (``extractall`` looked at a
+    member's folder for each member)."""
     check_archive(zf, target)
-    members = zf.infolist()
-    for member in members:
-        member.filename = _member_path(member)
-    zf.extractall(target, members=members)  # by entry: a lookup by the new name would miss
+    made = {Path(target)}
+    for member in zf.infolist():
+        name = _member_path(member)
+        path = Path(target, *name.rstrip("/").split("/"))
+        folder = path if name.endswith("/") else path.parent
+        if folder not in made:
+            folder.mkdir(parents=True, exist_ok=True)
+            made.update(folder.parents)
+            made.add(folder)
+        if not name.endswith("/"):
+            with zf.open(member) as packed, open(path, "wb") as unpacked:
+                shutil.copyfileobj(packed, unpacked)
 
 
 #: The most members an archive :func:`check_budget` passes: a central directory of more is

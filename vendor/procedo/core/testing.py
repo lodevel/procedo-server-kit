@@ -23,6 +23,13 @@ The widgets among that debris are deleted by Qt, never from inside the GC: a par
 torn down by its wrapper's dealloc mid-collection can free a nested layout twice (heap
 corruption, ``0xc0000374``).
 
+A suite that asks for it (``register_plugin(config, windows_guard=True)``) also fails a test that
+leaves a live window behind (``_left_windows``): a window kept alive by a fixture that only closed
+it piles up for the worker's life, and every later app-wide restyle (``setStyleSheet``,
+``setFont``, the theme) repolishes all of them — seconds per call after a few hundred tests.
+A test deletes what it makes: a fixture's teardown with ``delete_widgets``, a test body by
+handing each window it builds to ``delete_after_test``.
+
 A probe run outside ``tests/`` gets the same plugin with ``PYTEST_PLUGINS=procedo.core.testing``.
 """
 
@@ -30,6 +37,7 @@ from __future__ import annotations
 
 import errno
 import gc
+import importlib
 import os
 import re
 import socket
@@ -42,7 +50,7 @@ from pathlib import Path
 
 import pytest
 
-from . import app_identity, bundle_registry, project_local_state, venv_key, venv_pool
+from . import app_identity, app_settings, bundle_registry, project_local_state, venv_key, venv_pool
 
 #: The environment the per-user folders (and ``Path.home()``) are built from.
 _ENV_NAMES = ("APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME")
@@ -74,18 +82,49 @@ _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
 #: Where a worker's refusals outside its tests travel to the xdist controller.
 _REFUSED_OUTPUT = "procedo_refused_writes"
 _REFUSED_KEY = pytest.StashKey[list[str]]()
+#: Set by a suite that fails a test leaving a live window behind (``register_plugin``).
+_WINDOWS_GUARD_KEY = pytest.StashKey[bool]()
+#: Whether a test's call phase failed: its leftover windows are deleted, not reported (the
+#: failure already is, and a test stopped midway never reached its own clean-up).
+_CALL_FAILED_KEY = pytest.StashKey[bool]()
 
 _guarded: tuple[str, ...] = ()  # empty: the hook (which cannot be removed) is inert
 _gc_was_enabled = False  # the automatic GC's state before collection turned it off
+_known_windows: set[int] = set()  # the windows earlier tests left (already blamed), by address
+_to_delete: list = []  # the widgets handed to delete_after_test, deleted after the fixtures
 _refused: list[str] = []
 _hooked = False
 _session_patch: pytest.MonkeyPatch | None = None
 
 
-def register_plugin(config: pytest.Config) -> None:
-    """A conftest's ``pytest_configure`` call: once per process, whoever asks first."""
+def register_plugin(config: pytest.Config, *, windows_guard: bool = False) -> None:
+    """A conftest's ``pytest_configure`` call: once per process, whoever asks first. The
+    GUI-thread tripwire (``gui_tripwire``) and testmon's thread following (``testmon_threads``)
+    come with it. With *windows_guard*, a test that leaves a live window behind fails
+    (``_left_windows``)."""
     if not config.pluginmanager.has_plugin(__name__):
+        _absolute_pythonpath()
         config.pluginmanager.register(sys.modules[__name__], __name__)
+        for plugin in ("gui_tripwire", "testmon_threads"):
+            name = f"{__package__}.{plugin}"
+            try:
+                module = importlib.import_module(name)
+            except ModuleNotFoundError as exc:  # the server kit ships neither
+                if exc.name != name:
+                    raise
+            else:
+                config.pluginmanager.register(module, name)
+    if windows_guard:
+        config.stash[_WINDOWS_GUARD_KEY] = True
+
+
+def _absolute_pythonpath() -> None:
+    """The run's ``PYTHONPATH`` made absolute, for the child processes its tests start: a
+    relative entry (``src``) names another folder from a child's working folder, and an
+    installed copy of the app is imported there instead of the code under test."""
+    entries = os.environ.get("PYTHONPATH", "").split(os.pathsep)
+    if any(entries):
+        os.environ["PYTHONPATH"] = os.pathsep.join(os.path.abspath(e) for e in entries if e)
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -111,11 +150,14 @@ def isolate_per_user(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
 
 def sandbox(monkeypatch: pytest.MonkeyPatch, root: Path) -> Iterator[None]:
     """Redirect everything per-user under *root* (the test's ``tmp_path``) for one test; a
-    fixture runs it with ``yield from``, so the memoized seams are forgotten afterwards."""
+    fixture runs it with ``yield from``, so the memoized seams are forgotten afterwards. The
+    settings writes the test queued land first, in its own folder: the writer finds the folder
+    when it writes, and a late one would land in the next test's."""
     isolate_per_user(monkeypatch, root)
     try:
         yield
     finally:
+        app_settings.written().result(timeout=30)
         _forget_memoized()
 
 
@@ -303,13 +345,33 @@ def _no_real_os_open(request, monkeypatch):  # a name no test module reuses
 
 
 @pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):
+    report = yield
+    if report.when == "call" and report.failed:
+        item.stash[_CALL_FAILED_KEY] = True
+    return report
+
+
+@pytest.hookimpl(wrapper=True)
 def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None):
     """After the fixtures closed the test's windows — in a ``finally``: a raising finalizer's
-    debris is as lethal as a green test's."""
+    debris is as lethal as a green test's. Then, in a guarded suite, the windows this test
+    left alive fail it, when it passed (``_newly_left_windows``)."""
+    left: list[str] = []
     try:
-        return (yield)
+        result = yield
     finally:
+        delete_widgets(*_to_delete)
+        _to_delete.clear()
         _dispose_qt_debris()
+        if item.config.stash.get(_WINDOWS_GUARD_KEY, False):
+            left = _newly_left_windows()
+    if left and not item.stash.get(_CALL_FAILED_KEY, False):
+        raise AssertionError(
+            f"{item.nodeid} left {len(left)} live window(s) behind: {_counted(left)}. Delete "
+            "what the test makes (testing.delete_widgets, or deleteLater() after close())."
+        )
+    return result
 
 
 def _dispose_qt_debris() -> None:
@@ -353,6 +415,70 @@ def _delete_garbage_widgets() -> None:
             and QWidget.parent(obj) is None
         ):
             shiboken6.delete(obj)
+
+
+def delete_widgets(*widgets) -> None:
+    """Have Qt delete each widget still alive, at the test boundary (the pending
+    ``deleteLater()``s are delivered there, ``_dispose_qt_debris``). A fixture's teardown calls
+    it for every window it made, once it closed it and stopped what it runs: closed alone, a
+    window something still reaches (a lambda connected to its own child's signal, a service, a
+    list) lives for the worker's life."""
+    if not widgets:
+        return  # the server kit uses this plugin in an environment without Qt
+    import shiboken6
+
+    for widget in widgets:
+        if widget is not None and shiboken6.isValid(widget):
+            widget.deleteLater()
+
+
+def delete_after_test(widget):
+    """*widget*, deleted by Qt once the test's fixtures are torn down (``delete_widgets``): a
+    test body building a window hands it here, ``dlg = delete_after_test(Dialog(...))``."""
+    _to_delete.append(widget)
+    return widget
+
+
+#: Qt's own windows, never an app's: the tooltip label ``QToolTip`` keeps (hidden, reused by the
+#: next tooltip, deleted by Qt on its own timer).
+_QT_OWN_WINDOWS = frozenset({"QTipLabel"})
+
+
+def _left_windows() -> list:
+    """The live windows nothing owns: each parentless top-level widget but Qt's own. A window
+    parented to another (a dialog, a menu, Bench's one Waiting uploads window) dies with its
+    parent, so only the root is named."""
+    widgets = sys.modules.get("PySide6.QtWidgets")
+    if widgets is None or not isinstance(widgets.QApplication.instance(), widgets.QApplication):
+        return []
+    return [
+        w
+        for w in widgets.QApplication.topLevelWidgets()
+        if w.parentWidget() is None and w.metaObject().className() not in _QT_OWN_WINDOWS
+    ]
+
+
+def _newly_left_windows() -> list[str]:
+    """The class names of the windows alive now (``_left_windows``) that no earlier test left:
+    a test is blamed for its own windows only. They are never deleted here: a window torn down
+    under the code still holding it (a worker, a timer) can crash a later test; the test's own
+    teardown deletes it, once it stopped what it runs (``delete_widgets``)."""
+    import shiboken6
+
+    left = _left_windows()
+    alive = {shiboken6.getCppPointer(w)[0]: type(w).__name__ for w in left}
+    new = [name for address, name in alive.items() if address not in _known_windows]
+    _known_windows.clear()
+    _known_windows.update(alive)
+    return new
+
+
+def _counted(names: list[str]) -> str:
+    """``A ×2, B`` in first-seen order."""
+    counts: dict[str, int] = {}
+    for name in names:
+        counts[name] = counts.get(name, 0) + 1
+    return ", ".join(name if n == 1 else f"{name} ×{n}" for name, n in counts.items())
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -481,11 +607,8 @@ def _isolate_data_dirs(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
     ``bundle_registry``): they go under *root*."""
     for name in ("roaming_data_dir", "local_data_dir"):
         monkeypatch.setattr(app_identity, name, lambda name=name: root / f"_{name}")
-    # The bundle store is the checkout's own ``bundle/``: a dialog that lists it made one in the repo.
-    store = root / "_bundle_store"
-    monkeypatch.setattr(
-        bundle_registry, "bundle_store_path", lambda: store.mkdir(exist_ok=True) or store
-    )
+    # The bundle store is the checkout's own ``bundle/``: a test writing into it wrote in the repo.
+    monkeypatch.setattr(bundle_registry, "bundle_store_path", lambda: root / "_bundle_store")
 
 
 def _isolate_project_local_state(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
@@ -534,8 +657,29 @@ def this_python_stands_in(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         project_model,
         "existing_venv_python",
-        lambda root: Path(sys.executable) if (Path(root) / "bundle").is_dir() else None,
+        lambda root, files=None: Path(sys.executable) if (Path(root) / "bundle").is_dir() else None,
     )
+
+
+def engine_in(venv: Path, declared: dict | None = None, *, windows: bool = False) -> Path:
+    """The engine a test's stand-in environment says it has installed in *venv*, declaring
+    *declared* (the interface this app needs when None, ``bundle_installer.ENGINE_INTERFACE``:
+    without it the environment is refused as too old); in a Windows venv's layout when
+    *windows*. Returns its package folder."""
+    import json
+
+    from . import bundle_installer
+
+    packages = venv / ("Lib/site-packages" if windows else "lib/python3.12/site-packages")
+    folder = packages / "rules_packager_base"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "engine_interface.json").write_text(
+        json.dumps(
+            {"interface": bundle_installer.ENGINE_INTERFACE} if declared is None else declared
+        ),
+        encoding="utf-8",
+    )
+    return folder
 
 
 def bundle_folder(project_root: Path) -> Path:
@@ -658,3 +802,31 @@ def old_layout_tree(root: Path) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
     return root
+
+
+def write_bundle(
+    folder: Path,
+    bundle_id: str,
+    version: str,
+    files: dict[str, str] | None = None,
+    **manifest: object,
+) -> Path:
+    """*folder* (a project's ``bundle/``, a library's ``<id>/<version>/``) as a built bundle
+    holds it: *files* by their POSIX path in it (``defaults.json`` alone by default), and a
+    ``bundle.json`` (with *manifest*'s keys: ``python_packages``…) naming their digest, so it
+    matches its signature (``bundle_signature``). Returns *folder*."""
+    import json
+
+    from . import library_entry
+
+    folder = Path(folder)
+    for rel, text in (files if files is not None else {"defaults.json": "{}"}).items():
+        path = folder.joinpath(*rel.split("/"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    built: dict[str, object] = {"id": bundle_id, "version": version, **manifest}
+    built["bundle_sha256"] = library_entry.content_sha256(
+        library_entry.BUNDLE, folder, manifest=built
+    )
+    (folder / "bundle.json").write_text(json.dumps(built), encoding="utf-8")
+    return folder

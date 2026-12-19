@@ -12,7 +12,12 @@ library's line, a server's refusal — that may still carry one:
   bare;
 * the password of an address ``scheme://user:password@host`` (one with ``@`` or ``/`` in it, an
   address turned into a path with one slash or a backslash, ``mailto:``), and of a
-  ``user:password@host`` with no scheme.
+  ``user:password@host`` with no scheme;
+* a key no label names, by the exact form its provider gives it (``sk-…``, ``ghp_…``, a JWT): a
+  form no test or board name has; or the word with a digit after "key provided:".
+
+A secret no rule recognises (a password repeated in a server's sentence) is hidden where that
+server's text comes in, by the connection that sent it: :func:`hide`.
 
 A header named at the end of a line hides nothing of the next line. Prose ("the password is
 …") is not recognised.
@@ -20,7 +25,11 @@ A header named at the end of a line hides nothing of the next line. Prose ("the 
 
 from __future__ import annotations
 
+import base64
+import html
+import json
 import re
+from urllib.parse import quote, quote_plus
 
 HIDDEN = "[hidden]"
 #: The longest text from outside (a server's sentence in an error) the app keeps.
@@ -58,6 +67,16 @@ _RULES = (
         re.compile(r"\b((?i:token|passwd))[ \t]+" + _KEPT + r"(?=[^\s]*[A-Z0-9])[^\s,;\"')\]]{8,}"),
         r"\1 " + HIDDEN,
     ),
+    # a key with no label, in its provider's own form; "Incorrect API key provided: <key>"
+    (
+        re.compile(
+            r"\bsk-(?=[-\w]*\d)(?=[-\w]*[A-Za-z0-9]{20})[-\w]+"
+            r"|\b(?:gsk_|xai-|hf_|gh[opsur]_|github_pat_|AIza)(?=\w*\d)[-\w]{30,}"
+            r"|\beyJ[-\w]{10,}\.[-\w]{10,}(?:\.[-\w]*)?"
+            r"|(?<=\bkey provided: )\S*\d\S*\w"
+        ),
+        HIDDEN,
+    ),
     # a key naming a secret, and its value
     (
         re.compile(
@@ -67,6 +86,36 @@ _RULES = (
         r"\1\2" + HIDDEN,
     ),
 )
+
+
+#: From this length on, a secret is hidden inside a longer word too (``\\n<token>`` in a repr).
+_ANYWHERE = 8
+
+
+def hide(text: str, secret: str) -> str:
+    """*text*, which a server sent, without *secret*, the one this PC signed in to it with: as it
+    is and as JSON, HTML, an address, Base64 or a repr spells it. Before it is cut or reworded."""
+    if not secret or not text:
+        return text
+    escaped = json.dumps(secret)[1:-1]
+    in_address = {quote(secret, safe=""), quote(secret), quote_plus(secret)}
+    raw = secret.encode("utf-8")
+    spelled = {
+        secret,
+        escaped,
+        escaped.replace("/", "\\/"),
+        json.dumps(secret, ensure_ascii=False)[1:-1],
+        repr(secret)[1:-1],
+        html.escape(secret),
+    }
+    spelled |= in_address | {re.sub("%..", lambda m: m[0].lower(), s) for s in in_address}
+    spelled |= {base64.b64encode(raw).decode(), base64.urlsafe_b64encode(raw).decode()}
+    for form in sorted(spelled, key=len, reverse=True):
+        if len(form) >= _ANYWHERE:
+            text = text.replace(form, HIDDEN)
+        elif form in text:  # a short one as a word of its own only
+            text = re.sub(rf"(?<!\w){re.escape(form)}(?!\w)", HIDDEN, text)
+    return text
 
 
 def redact(text: str) -> str:
@@ -79,5 +128,5 @@ def redact(text: str) -> str:
 def foreign(text: str) -> str:
     """A text from outside the app (a server's sentence) as it is kept, shown and logged: its
     first :data:`FOREIGN_MAX` characters ("…" after), any secret in it hidden."""
-    cut = text if len(text) <= FOREIGN_MAX else text[:FOREIGN_MAX] + "\u2026"
-    return redact(cut)
+    text = redact(text)  # before the cut: half a secret is not recognised
+    return text if len(text) <= FOREIGN_MAX else text[:FOREIGN_MAX] + "\u2026"

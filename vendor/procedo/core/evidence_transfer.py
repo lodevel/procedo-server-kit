@@ -76,11 +76,11 @@ from .evidence_board import split_path
 from .evidence_form import (
     Answer,
     EvidenceForm,
+    Fetcher,
     Held,
     Rel,
     Unit,
     by_unit,
-    held_of_file,
 )
 from .evidence_owner import MARKER
 from .evidence_shared_layout import CONVERSIONS
@@ -126,6 +126,9 @@ class TransferReport:
     #: Source files the destination keeps no place for (a part file, for the
     #: database), with why: never carried, never removed.
     not_carried: list[str] = field(default_factory=list)
+    #: A line for each report sent without its page, its page not drawn from its record
+    #: (:func:`report_rebuild.without_page`).
+    warnings: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -159,17 +162,23 @@ def _shown(rel: Rel) -> str:
 
 
 def transfer_problem(
-    project_root: Path, source: Any, destination: Any, *, project_id: str, scan: bool = True
+    source: Any,
+    destination: Any,
+    *,
+    project_id: str,
+    name: str,
+    scan: bool = True,
 ) -> str | None:
     """Why this project's evidence cannot move from ``source`` to ``destination`` (``None``:
-    it can), in the user's words. I/O on both stores, so it runs on a worker before the user is
-    asked to confirm — and again inside the move.
+    it can), in the user's words (*name*: the project's, ``ProjectModel.shown_name``). I/O on
+    both stores, so it runs on a worker before the user is asked to confirm — and again inside
+    the move.
 
     ``scan=False`` checks the selected locations without walking the source. Content checks
     belong to the confirmed operation, whose rename or copy path performs the checks appropriate
     to it before moving anything."""
     if not project_id:
-        return f"{Path(project_root).name} has no project_id"
+        return f"{name} has no project_id"
     src, dst = form_of(source), form_of(destination)
     if src is None or dst is None:
         kind = getattr(source if src is None else destination, "TYPE_LABEL", "this storage")
@@ -199,7 +208,7 @@ def link_problem(src: EvidenceForm, then: str = "move the evidence again") -> st
 
 
 def _copy_unit(
-    destination: EvidenceForm, unit: Unit, rels: list[Rel], fetch: Callable[[Rel], Path | None]
+    destination: EvidenceForm, unit: Unit, rels: list[Rel], fetch: Fetcher
 ) -> dict[Rel, Answer]:
     """One unit landed at the destination (:meth:`EvidenceForm.put_unit`)."""
     return destination.put_unit(unit, rels, fetch)
@@ -219,20 +228,9 @@ def _copy(
     kept: dict[Rel, str] = {}
     derived: list[Rel] = []
     copied = present = 0
-    count = 0
     for unit, rels in by_unit(planned):
         check_cancel()
-        fetched: dict[Rel, Held] = {}
-
-        def fetch(rel: Rel, _fetched: dict[Rel, Held] = fetched) -> Path | None:
-            nonlocal count
-            check_cancel()
-            count += 1
-            local = source.fetch(rel, scratch / str(count))
-            if local is not None:
-                _fetched[rel] = held_of_file(rel, local)
-            return local
-
+        fetch = Fetcher(source, scratch, check_cancel)
         answers = _copy_unit(destination, unit, rels, fetch)
         for rel in rels:
             answer = answers.get(rel, "not written by the destination")
@@ -241,7 +239,7 @@ def _copy(
             elif isinstance(answer, str):
                 kept[rel] = answer
             else:
-                held[rel] = fetched[rel]
+                _raw, held[rel] = fetch.read(rel)
                 copied += answer
                 present += not answer
             steps.tick()
@@ -429,7 +427,7 @@ def _remove_source(
 # ---------------------------------------------------------------------------
 
 
-def _still_ours(project_root: Path, live: dict[str, Any]) -> None:
+def _still_ours(project_root: Path, live: dict[str, Any], name: str) -> None:
     """The project must still name the store this pass is moving out of — read under
     the source's lock when the pass starts, and again right before the switch.
 
@@ -440,7 +438,7 @@ def _still_ours(project_root: Path, live: dict[str, Any]) -> None:
     if evidence_config.read_spec(project_root) != live:
         raise EvidenceError(
             "invalid",
-            f"{project_root.name}'s evidence store was changed elsewhere while its "
+            f"{name}'s evidence store was changed elsewhere while its "
             "evidence was moving — nothing was switched and nothing was removed",
         )
 
@@ -471,12 +469,21 @@ def kept_lines(kept: dict[Rel, str]) -> list[str]:
     return [f"{_shown(rel)} ({why})" for rel, why in sorted(kept.items())]
 
 
+def pass_warnings(destination: EvidenceForm) -> list[str]:
+    """What the pass *destination* landed in warns of: each report sent without its page
+    (:func:`report_rebuild.without_page`)."""
+    from . import report_rebuild
+
+    return report_rebuild.without_page(getattr(destination, "pass_ctx", None))
+
+
 def transfer_evidence(
     project_root: Path,
     source: Any,
     destination: Any,
     target_spec: dict[str, Any],
     *,
+    name: str,
     progress: Callable[[int, int], None] | None = None,
     cancel: threading.Event | None = None,
     copy_only: bool = False,
@@ -484,7 +491,8 @@ def transfer_evidence(
 ) -> TransferReport:
     """Move this project's shared evidence from ``source`` to ``destination`` and
     switch ``config.json`` to ``target_spec``, or copy without switching/deleting
-    when ``copy_only`` is set.
+    when ``copy_only`` is set; *name*: the project's (``ProjectModel.shown_name``), which
+    a refusal or a cancel says.
 
     ``progress(done, total)`` reports the rename phase, or ticks per file while
     copying, verifying and removing when a folder rename is unavailable.
@@ -500,7 +508,7 @@ def transfer_evidence(
         else evidence_config.read_spec(project_root)
     )
     project_id = read_project_id(project_root) or ""
-    problem = transfer_problem(project_root, source, destination, project_id=project_id, scan=False)
+    problem = transfer_problem(source, destination, project_id=project_id, name=name, scan=False)
     if problem is not None:
         raise EvidenceError("invalid", problem)
     if evidence_outbox.pending(source, project_id) and not evidence_outbox_lock.uploads_held(
@@ -515,19 +523,19 @@ def transfer_evidence(
         )
     src, dst = form_of(source), form_of(destination)
     places = (src.label, dst.label)
-    _still_ours(project_root, live)
+    _still_ours(project_root, live, name)
     if not copy_only and evidence_rename.try_rename(
         project_root, source, destination, target_spec, progress=progress, cancel=cancel
     ):
         _uploads_follow(source, destination, project_id)
         return TransferReport(*places, renamed=True)
-    problem = transfer_problem(project_root, source, destination, project_id=project_id)
+    problem = transfer_problem(source, destination, project_id=project_id, name=name)
     if problem is not None:
         raise EvidenceError("invalid", problem)
     cancelled = (
-        f"copying {project_root.name}'s evidence was cancelled"
+        f"copying {name}'s evidence was cancelled"
         if copy_only
-        else f"moving {project_root.name}'s evidence was cancelled before the switch"
+        else f"moving {name}'s evidence was cancelled before the switch"
     )
 
     def check_cancel() -> None:
@@ -544,7 +552,7 @@ def transfer_evidence(
     # benches passed together, each then emptying the source into its own store.
     with contextlib.ExitStack() as held_open, src.move_lock(project_id, cancel):
         held_open.callback(let_go, src)
-        _still_ours(project_root, live)
+        _still_ours(project_root, live, name)
         try:
             planned = src.walk()
             before = src.stamps(planned)
@@ -567,9 +575,10 @@ def transfer_evidence(
                     "it again",
                 )
             check_cancel()  # the last point of return: after the switch the move completes
-            _still_ours(project_root, live)
+            _still_ours(project_root, live, name)
             counts = {"copied": copied, "present": present, "not_carried": len(kept)}
             not_carried = kept_lines(kept)
+            warnings = pass_warnings(dst)
             if copy_only:
                 dst.finish(counts)
                 return TransferReport(
@@ -579,6 +588,7 @@ def transfer_evidence(
                     source_kept=True,
                     copied_only=True,
                     not_carried=not_carried,
+                    warnings=warnings,
                 )
             _record_switch(src, project_root, dst)
             evidence_config.write_spec(project_root, target_spec)
@@ -590,7 +600,9 @@ def transfer_evidence(
         if src.local_root is None:
             # A source that is not a folder on this PC is left alone: deleting evidence on a
             # server or in the database is an approved delete of its own.
-            return TransferReport(*places, copied, present, 0, [], True, not_carried=not_carried)
+            return TransferReport(
+                *places, copied, present, 0, [], True, not_carried=not_carried, warnings=warnings
+            )
         _drop_derived(src, derived)
         removed, left = _remove_source(src, dst, held, before, steps)
         stays = {_shown(rel) for rel in kept}  # never carried: listed as such, not as kept
@@ -612,6 +624,7 @@ def transfer_evidence(
             False,
             late_runs=late,
             not_carried=not_carried,
+            warnings=warnings,
         )
 
 
@@ -665,15 +678,19 @@ def render_question(
     )
 
 
+def _warnings_text(report: TransferReport) -> str:
+    return "".join(f"\n\n⚠ {line}" for line in report.warnings)
+
+
 def _not_carried_text(report: TransferReport) -> str:
     if not report.not_carried:
-        return ""
+        return _warnings_text(report)
     shown = "\n".join(f"  {p}" for p in report.not_carried[:20])
     more = f"\n  … and {len(report.not_carried) - 20} more" if len(report.not_carried) > 20 else ""
     return (
         f"\n\nNot carried — the new store keeps no place for them, so they stay where they "
         f"were ({len(report.not_carried)}):\n{shown}{more}"
-    )
+    ) + _warnings_text(report)
 
 
 def render_transfer(report: TransferReport) -> str:

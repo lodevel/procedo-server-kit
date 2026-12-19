@@ -1,8 +1,9 @@
 """One virtual environment per BUNDLE, shared by every project that uses it.
 
 A project venv holds exactly what its bundle installs — the wheels its
-``wheels/requirements.txt`` names plus the pins it pulls from PyPI — and nothing of the
-project itself. So it is a pure function of *(bundle content, interpreter)*, and
+``wheels/requirements.txt`` names plus the pins it pulls from PyPI (a self-sufficient
+bundle ships them too) — and nothing of the project itself. So it is a pure function
+of *(bundle content, interpreter)*, and
 keeping one per project was keeping N identical copies of a 300 MB tree: every
 project on the baseline bundle had its own, and creating a project meant waiting
 for pip to build a venv this machine already had.
@@ -53,13 +54,24 @@ import shutil
 import subprocess
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import app_settings, atomic_write, project_local_state, python_runtime
+from . import (
+    app_settings,
+    atomic_write,
+    bundle_registry,
+    engine_door,
+    project_local_state,
+    python_runtime,
+)
+from .bundle_platform import offline_bundle
+from .file_cache import FileCache
+from .kit_instrument import install_guard
 from .paths import folder_link_under, is_link
 from .process_alive import pid_alive
 from .process_job import ProcessJob, Stopped
@@ -67,9 +79,12 @@ from .venv_key import (
     NO_BUNDLE,
     bundle_python,
     bundle_ref,
+    declared_python,
     key_for_project,
+    known_ref,
     missing_wheels,
     project_bundle_dir,
+    read_bundle_manifest,
     requirements_file,
     venv_key,
     wheel_files,
@@ -95,6 +110,8 @@ _BUILDING_PREFIX = ".building."
 #: What the last successful install put in this venv (id, version, wheels, when).
 _INSTALL_RECORD_NAME = ".bundle_installed.json"
 
+#: The engine's check of an environment's packages, run by that environment's Python.
+PACKAGES_CHECK = "rules_packager_base.bundle_tools.installed_packages"
 #: ``python -m venv`` on a cold cache with a virus scanner watching: ~10-30 s.
 _VENV_TIMEOUT_S = 180
 #: A full bundle install (several wheels + transitive deps off PyPI): 60-180 s.
@@ -190,8 +207,10 @@ def _usable(folder: Path) -> bool:
 
 
 def folder_name(bundle_dir: Path, key: str) -> str:
-    """``<id>-<version>__<key12>`` — a label for a human, never something matched on."""
-    bundle_id, version = bundle_ref(bundle_dir)
+    """``<id>-<version>__<key12>`` — a label for a human, never something matched on. The id
+    and version are the ones the key was made from (``venv_key.known_ref``: its read of
+    ``bundle.json``, never read again for the name)."""
+    bundle_id, version = known_ref(key) or bundle_ref(bundle_dir)
     label = project_local_state.readable_name(f"{bundle_id or 'bundle'}-{version or '0'}")
     return f"{label}__{key[:12]}"
 
@@ -231,22 +250,23 @@ def folder_for_key(bundle_dir: Path, key: str) -> Path:
     return claimed
 
 
-def resolve(project_path: Path | str) -> Path | None:
-    """The COMPLETE pool folder this project runs in, or ``None`` when it has none."""
-    key = key_for_project(project_path)
+def resolve(project_path: Path | str, files: FileCache | None = None) -> Path | None:
+    """The COMPLETE pool folder this project runs in, or ``None`` when it has none (*files*: as
+    ``venv_key.read_bundle_manifest``)."""
+    key = key_for_project(project_path, files)
     if key is None:
         return None
     folder = folder_for_key(project_bundle_dir(project_path), key)
     return folder if _usable(folder) and marker_key(folder) == key else None
 
 
-def placement(project_path: Path | str) -> Path | None:
+def placement(project_path: Path | str, files: FileCache | None = None) -> Path | None:
     """Where this project's environment is, or WOULD be — ``None`` without a bundle.
 
     What the editor bridge shows a user who has no venv yet, and where the install
-    record for one is written.
+    record for one is written. *files*: as ``venv_key.read_bundle_manifest``.
     """
-    key = key_for_project(project_path)
+    key = key_for_project(project_path, files)
     if key is None:
         return None
     return folder_for_key(project_bundle_dir(project_path), key)
@@ -298,8 +318,21 @@ ENGINE = "engine"  #: an engine process answering an app's ops (the CHILD's pid,
 
 def engine_token(owner_pid: int | None = None) -> str:
     """``engine-<app pid>``: the app that owns the engine is in the name, so a delete
-    can tell its own engines (it stops them) from another window's (it refuses)."""
+    can tell its own engines (it stops them) from another window's (it asks that app to
+    stop them, over :mod:`engine_door`)."""
     return f"{ENGINE}-{os.getpid() if owner_pid is None else owner_pid}"
+
+
+def token_of(claim_name: str) -> str:
+    """Why a claim holds its environment: the token of ``in_use.<pid>.<token>``."""
+    parts = claim_name.split(".", 2)
+    return parts[2] if len(parts) == 3 else ""
+
+
+def engine_owner(claim_name: str) -> int | None:
+    """The app process whose engine a claim is, or None for another kind of claim."""
+    kind, _, owner = token_of(claim_name).partition("-")
+    return int(owner) if kind == ENGINE and owner.isdigit() else None
 
 
 def _build_claim(pid: int) -> str:
@@ -340,15 +373,35 @@ def release(folder: Path | None, pid: int, token: str) -> None:
         logger.debug("Could not release %s for %s.%s", folder, pid, token, exc_info=True)
 
 
+@contextmanager
+def keep_for_activation(folder: Path) -> Iterator[None]:
+    """Keep a ready environment through a project swap, including another window's sweep."""
+    pid, token = os.getpid(), f"activation-{uuid.uuid4().hex}"
+    try:
+        (folder / _claim_name(pid, token)).touch(exist_ok=False)
+    except OSError as exc:
+        raise BuildFailed(f"Could not keep the environment at {folder}: {exc}") from exc
+    try:
+        if not _usable(folder):
+            raise BuildFailed(f"The environment at {folder} is no longer available.")
+        yield
+    finally:
+        release(folder, pid, token)
+
+
 def claim_child(project_path: Path | str, pid: int, token: str) -> Path | None:
     """Claim this project's environment for a CHILD process, and say which folder.
 
     The pid is the child's, so the claim lives exactly as long as the thing that
     would break: a test that runs for twenty minutes keeps it for twenty minutes,
-    and one that is killed leaves a pid the operating system reports as gone.
+    and one that is killed leaves a pid the operating system reports as gone. A claim
+    for this app's engine opens this app's door too (:mod:`engine_door`): a Reinstall in
+    another window asks through it for the engine to stop.
     """
     folder = resolve(project_path)
     claim(folder, pid, token)
+    if token == engine_token():
+        engine_door.listen(lambda venv_folder: stop_engines(venv_folder=venv_folder))
     return folder
 
 
@@ -411,15 +464,15 @@ def in_use(folder: Path) -> bool:
 
 
 def busy_claims(folder: Path) -> list[str]:
-    """Live claims other than this window's own — what makes a delete unsafe NOW.
+    """Live claims that make a *Reinstall*'s delete unsafe NOW.
 
-    What the project-configuration *Reinstall* path asks before it deletes: this
-    window is about to give its own claim up, and :func:`destroy` stops this window's
-    own engines; everything that is left is a test subprocess, a bench daemon or
-    another window's engine that would lose the tree it is executing out of.
+    What the project-configuration *Reinstall* path asks before it deletes. A window that
+    merely has the environment open (this one, or another) runs nothing out of it and finds
+    it rebuilt; :func:`destroy` stops this window's own engines. Everything that is left is
+    a test subprocess, a bench daemon or another window's engine that would lose the tree
+    it is executing out of.
     """
-    mine = _claim_name(os.getpid(), OPEN)
-    return sorted(name for name in _others_claims(folder) if name != mine)
+    return sorted(name for name in _others_claims(folder) if token_of(name) != OPEN)
 
 
 def _others_claims(folder: Path) -> list[str]:
@@ -445,7 +498,7 @@ def stop_engines(
     deleted under them) or serving ``project_root`` (closed, or its bundle changed;
     ``wait`` until they are gone). Their claims name this app (:func:`engine_token`),
     so the proofs in :func:`destroy` let them through; another window's engine
-    refuses the delete."""
+    refuses the delete until that window stopped it (asked over :mod:`engine_door`)."""
     try:
         from procedo.engine_client import engine
     except ImportError:
@@ -453,13 +506,14 @@ def stop_engines(
     engine.stop(venv_folder=venv_folder, project_root=project_root, wait=wait)
 
 
-def destroy(folder: Path) -> bool:
+def destroy(folder: Path, *, reinstall: bool = False) -> bool:
     """Delete a pool folder, having re-proved right here that it may be deleted.
 
     Proved again at the call, not inherited from the caller that chose it: directly
     under the pool root, carrying this pool's marker, held by nobody alive but this
-    process's own engines, and with no directory link a delete could escape through.
-    Only then are those engines stopped, so a refused delete never stops one.
+    process's own engines (for a *reinstall*, the user's own act, also windows that
+    merely have it open: :func:`busy_claims`), and with no directory link a delete could
+    escape through. Only then are those engines stopped, so a refused delete never stops one.
 
     ``.complete`` goes FIRST, so a delete that dies half-way (Windows keeps a file
     open) leaves a tree nothing can resolve as an environment instead of a gutted one
@@ -476,7 +530,8 @@ def destroy(folder: Path) -> bool:
     if not marker_key(folder):
         logger.warning("Refusing to delete %s: it carries no %s marker", folder, _KEY_MARKER)
         return False
-    if folder == _HELD or _others_claims(folder) or being_built(folder):
+    held = busy_claims(folder) if reinstall else _others_claims(folder)
+    if folder == _HELD or held or being_built(folder):
         logger.info("Not deleting %s: a live process holds it", folder)
         return False
     link = folder_link_under(folder)  # this repo has already paid for deleting through one
@@ -607,17 +662,25 @@ def _pip_install(python: Path, bundle_dir: Path, *, progress: Callable[[str], No
     alone no-ops when pip sees the version already installed, so a bundle rebuilt at
     the same version would never land. Pass 1 installs ``requirements.txt``: the
     bundle's wheels (``--find-links`` prefers its ``wheels/`` folder) and the exact
-    third-party pins, from pip's configured index (the owner: "I will always have
-    internet"). Pass 2 force-reinstalls the bundle's own wheel files only; the pins
-    are already at their exact versions.
+    third-party pins, which are complete: ``--no-deps``, or pip would fetch what the bundle
+    leaves out (the engine's ``bundle_tools.installed_packages``). The installed baseline
+    uses its offline wheelhouse. Other bundles use pip's configured index, unless they are self-sufficient (they ship
+    every pin and ``--no-index``). Pass 2 force-reinstalls the bundle's own
+    wheel files only; the pins are already at their exact versions.
     """
     wheels = wheels_dir(bundle_dir)
     own = [str(w) for w in wheel_files(bundle_dir)]
     pip = [str(python), "-m", "pip", "install"]
+    wheelhouse = bundle_registry.shipped_bundle_wheelhouse(bundle_dir)
+    if wheelhouse is not None:
+        pip.extend(["--no-index", "--find-links", str(wheelhouse)])
     passes = [
         (
             "pip install (resolve)",
-            ["--upgrade", "--find-links", str(wheels), "-r", str(requirements_file(bundle_dir))],
+            [
+                *("--upgrade", "--no-deps", "--find-links", str(wheels)),
+                *("-r", str(requirements_file(bundle_dir))),
+            ],
         )
     ]
     if own:  # pip refuses an install that names nothing
@@ -643,9 +706,8 @@ def build_into(venv_dir: Path, bundle_dir: Path, progress: Callable[[str], None]
     that writes a stub interpreter in milliseconds, because a real ``python -m venv``
     on this drive costs tens of seconds and proves nothing about any of it.
 
-    One pip install call: the owner always has a network, so there is no offline
-    pass to try first and no online pass to fall back to — a failure here is simply
-    reported, whatever it names.
+    The shipped baseline uses its offline wheelhouse. The dependency resolution
+    uses one source per attempt and reports any failure.
     """
     job = _BUILD_JOBS[threading.get_ident()]
     tag = bundle_python(bundle_dir)
@@ -664,15 +726,26 @@ def build_into(venv_dir: Path, bundle_dir: Path, progress: Callable[[str], None]
         if not base.samefile(runtime):
             raise BuildFailed("The environment was created with a different runtime.")
         atomic_write.write_json(venv_dir.parent / _BASE_PYTHON, {"executable": str(base)})
-        return log + "\n\n" + _pip_install(python, bundle_dir, progress=progress)
+        log += "\n\n" + _pip_install(python, bundle_dir, progress=progress)
+        packages = project_local_state.site_packages_in(venv_dir)
+        # Nothing resolved the pins here: a missing package fails the build, not a test's import.
+        # An engine without the check is older than the app needs, and refused as such
+        # (``bundle_installer.engine_too_old``).
+        if packages.joinpath(*PACKAGES_CHECK.split(".")).with_suffix(".py").is_file():
+            check = [str(python), "-I", "-m", PACKAGES_CHECK]
+            log += _run(check, cwd=None, timeout=_PIP_TIMEOUT_S, what="pip check") + "\n\n"
+        # The AI's instrument guard, as in the app's own Python: inert unless OpenCode ran this.
+        install_guard(packages)
+        return log
     except Stopped as exc:
         raise BuildStopped(stopped_text(STOPPED_REASON)) from exc
     except (python_runtime.RuntimeSetupError, OSError) as exc:
         raise BuildFailed(str(exc)) from exc
 
 
-def _write_record(folder: Path, bundle_dir: Path, wheel_count: int) -> None:
-    bundle_id, version = bundle_ref(bundle_dir)
+def _write_record(folder: Path, bundle_id: str, version: str, wheel_count: int) -> None:
+    """The environment's install record: the bundle it was built from (its id and version as
+    the build read them) and its wheel count."""
     atomic_write.write_json(
         install_record_in(folder),
         {
@@ -684,33 +757,42 @@ def _write_record(folder: Path, bundle_dir: Path, wheel_count: int) -> None:
     )
 
 
-def ensure(bundle_dir: Path | str, *, progress: Callable[[str], None] | None = None) -> Ensured:
-    """Make sure this machine has the environment for *bundle_dir*, building it if not.
-
-    The whole point of the pool: a second project on a bundle this machine already
-    built for costs one stat sweep and no pip at all.
-
-    Raises:
-        BuildFailed: the bundle is not installable (none, or built for another
-            Python), or venv/pip refused.
-        BuildInProgress: another window on this machine is building this very key.
-    """
-    bundle_dir = Path(bundle_dir)
-    say = progress or _PROGRESS.get()
-    key = venv_key(bundle_dir)
-    if key is None:
-        missing = missing_wheels(bundle_dir)
+def installable_key(bundle_dir: Path, *, cache_as: Path | None = None) -> str:
+    """Resolve the candidate's key and check its Python before disturbing a running bench.
+    Its ``bundle.json`` and ``requirements.txt`` are read once, for the checks and the key."""
+    files = FileCache()
+    manifest = read_bundle_manifest(bundle_dir, files) or {}
+    offline = offline_bundle(manifest)
+    if offline is not None and not offline.fits:
+        raise BuildFailed(offline.project_message(f"{manifest['id']} {manifest['version']}"))
+    missing = missing_wheels(bundle_dir, files)
+    if missing:
         raise BuildFailed(
             f"{NO_BUNDLE}\n\nMissing from {wheels_dir(bundle_dir)}: {', '.join(missing)}"
-            if missing
-            else NO_BUNDLE
         )
-    bundle_id, version = bundle_ref(bundle_dir)
-    built_for = bundle_python(bundle_dir)
+    key = venv_key(bundle_dir, cache_as=cache_as, files=files)
+    if key is None:
+        raise BuildFailed(NO_BUNDLE)
     try:
-        python_runtime.validate_tag(built_for)
+        python_runtime.validate_tag(declared_python(manifest))
     except python_runtime.RuntimeSetupError as exc:
         raise BuildFailed(str(exc)) from exc
+    return key
+
+
+def ensure(bundle_dir: Path | str, *, progress: Callable[[str], None] | None = None) -> Ensured:
+    """Resolve or build this bundle's environment. Raise BuildFailed if it cannot be
+    installed, or BuildInProgress if another window is building the same key."""
+    bundle_dir = Path(bundle_dir)
+    return ensure_for_key(bundle_dir, installable_key(bundle_dir), progress=progress)
+
+
+def ensure_for_key(
+    bundle_dir: Path, key: str, *, progress: Callable[[str], None] | None = None, trim: bool = True
+) -> Ensured:
+    """Reuse or build the environment for the candidate checked by :func:`installable_key`."""
+    say = progress or _PROGRESS.get()
+    bundle_id, version = bundle_ref(bundle_dir)
     wheel_count = len(wheel_files(bundle_dir))
 
     folder = folder_for_key(bundle_dir, key)
@@ -775,21 +857,24 @@ def ensure(bundle_dir: Path | str, *, progress: Callable[[str], None] | None = N
     # three-minute pip run away because a metadata file could not be written is a
     # trade nobody would make, and it is what writing it inside the build did.
     try:
-        _write_record(folder, bundle_dir, wheel_count)
+        _write_record(folder, bundle_id, version, wheel_count)
     except OSError:
         logger.warning(
             "Environment built, but its install record could not be written at %s",
             install_record_in(folder),
             exc_info=True,
         )
-    # The pool just grew: this is the moment the limit is applied. Here rather
-    # than at the call site because every builder runs off the GUI thread already,
-    # and an eviction that fails is never a failed install.
+    if trim:
+        apply_limit()
+    return Ensured(folder, key, bundle_id, version, wheel_count, built=True, pip_log=pip_log)
+
+
+def apply_limit() -> None:
+    """Apply the pool limit after a build or successful activation. Eviction is advisory."""
     try:
         evict()
     except Exception:  # noqa: BLE001 — a full pool is not a broken environment
         logger.warning("Could not apply the environment limit", exc_info=True)
-    return Ensured(folder, key, bundle_id, version, wheel_count, built=True, pip_log=pip_log)
 
 
 # --------------------------------------------------------------------------- #
@@ -865,16 +950,9 @@ def sweep() -> None:
     does is the CONSERVATIVE one: anything stamped since this process began is being
     taken up right now and is left alone (:data:`_STARTED`). The limit is applied in
     full after every build, when the project being opened has already stamped its own.
-
-    Also removes the per-project ``.venv`` folders the one-venv-per-project layout left
-    behind. They are app-owned, re-creatable and can be hundreds of megabytes each —
-    freeing that space is the whole point of this change — and nothing reads them any
-    more. Everything else in a project's state folder (its media cache, the sync's
-    origin record and trash, this machine's working copies) is untouched.
     """
     try:
         _clear_abandoned_builds()
         evict(used_before=_STARTED)
-        project_local_state.remove_legacy_venvs()
     except Exception:  # noqa: BLE001 — a background sweep may never take the app down
         logger.warning("Virtual-environment sweep failed", exc_info=True)

@@ -2,9 +2,11 @@
 publish time, which also adds it to the run's ``results.json``) and every reader that asks "is this still the version that ran?"
 (the history row, the report warning).
 
-A test's *definition* is ``tests/<test>/procedure.json`` + ``test.py``, hashed
-together in that order — a code test's, every file of its ``openhtf/`` folder and the
-``functions/`` files they import (:func:`code_files`); the project's *bundle* is whatever
+A test's *definition* is ``tests/<test>/procedure.json``, ``test.py``, shared ``equipment.json``
+and the ``functions/`` files they run: those ``test.py`` imports and
+those its ``Call`` steps name (:func:`text_functions`) — a code test's, every file of its
+``openhtf/`` folder and the ``functions/`` files they import (:func:`code_files`); the project's
+*bundle* is whatever
 :func:`project_bundle.read_active_bundle` resolves. Neither needs the evidence
 store — both are pure functions of the project on disk.
 
@@ -26,6 +28,11 @@ documents run from the start copy as the test's files would.
 
 A run records its test's hidden id (``test_id``, :func:`test_id_of`) beside its name, read from
 the test's ``test.json`` at the run's start like the rest, never kept from the project's open.
+
+A run records whether its bundle matched its signature when it ran (``bundle_signature``): its
+bundle ref gains ``"modified": true`` when it did not, and nothing when it did (:func:`signed`).
+The ref travels in the run's manifest and in its record's ``metadata.procedo``, which every
+storage keeps as it was sent.
 """
 
 from __future__ import annotations
@@ -36,22 +43,29 @@ import importlib.metadata
 import json
 import logging
 import os
-from collections.abc import Callable, Collection
+import stat
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import TYPE_CHECKING
+from pathlib import Path, PureWindowsPath
+from typing import TYPE_CHECKING, Any
 
 from . import (
     atomic_write,
     bench_values,
+    bundle_signature,
     config_manager,
+    equipment_settings,
+    file_cache,
     paths,
     project_bundle,
+    python_ast,
     run_record,
     test_format,
 )
 from .evidence_store import FUNCTIONS, RESULT_FILE
+from .file_cache import FileCache
 from .paths import plain_file
+from .project_bundle import BundleUsed, bundle_used, used_of
 
 if TYPE_CHECKING:
     from .run_choice import ToRun
@@ -68,6 +82,8 @@ SAVE_OWN = frozenset({RESULT_FILE, "interactive_log.jsonl"})
 #: The folder of a run that holds the documents its draft ran with, and their role in its
 #: manifest.
 DEFINITION = "definition"
+#: The key a run's bundle ref gains when its bundle did not match its signature (:func:`signed`).
+MODIFIED = "modified"
 #: Why Bench does not run a test that has no id (:func:`test_id_of`).
 NO_TEST_ID = (
     "This test can't be run: its test.json can't be read. Open it in Studio and save it again."
@@ -75,18 +91,11 @@ NO_TEST_ID = (
 
 
 @dataclass(frozen=True)
-class BundleUsed:
-    """The bundle a run runs on, read once: its ref and its ``python_packages``."""
-
-    ref: dict[str, str] | None  # {"id", "version"}, or None with no active bundle
-    python_packages: tuple = ()  # bundle.json's entries as they are
-
-
-@dataclass(frozen=True)
 class RunProvenance:
     test: str
-    bundle: dict[str, str] | None  # {"id", "version"}, or None with no active bundle
-    definition_sha256: str  # "" when the test has no procedure.json or test.py
+    #: {"id", "version"} (+ ``"modified": True``, :func:`signed`), or None with no active bundle
+    bundle: dict | None
+    definition_sha256: str  # "" without an executable definition
     app_version: str  # "" when the package carries no installed metadata
     python_packages: tuple = ()  # the bundle's, recorded with the run's functions
     attachments: str = run_record.SEPARATE  # the project's, how the run keeps its files
@@ -109,135 +118,366 @@ class RunProvenance:
 @dataclass(frozen=True)
 class RunStart:
     """What a test runs, read once at its start: its files' bytes, by their names in the run folder
-    (``test.py``; a code test's ``openhtf/…`` and ``functions/…``), the one that runs (``entry``),
+    (``test.py`` and the ``functions/…`` it runs; a code test's ``openhtf/…`` and
+    ``functions/…``), the one that runs (``entry``),
     and the provenance taken from them."""
 
     files: dict[str, bytes]
     entry: str
     provenance: RunProvenance
+    #: A code test's instruments, the row each plug is given: ``{id: row}`` (none for a text test).
+    rows: dict = field(default_factory=dict)
 
     @property
     def source(self) -> str:
         return self.files[self.entry].decode("utf-8")
 
 
-def text_digest(procedure: bytes, script: bytes) -> str:
-    """sha256 of a text test's definition: its ``procedure.json`` then its ``test.py``."""
+def text_digest(
+    procedure: bytes,
+    script: bytes | None,
+    functions: dict[str, bytes],
+    equipment: bytes | None = None,
+) -> str:
+    """Hash the procedure, generated script, optional equipment settings and function files."""
     h = hashlib.sha256()
     h.update(procedure)
-    h.update(script)
+    if script is None:
+        h.update(b"\0guided-without-script\0")
+    else:
+        h.update(script)
+    if equipment is not None:
+        _hash_files(h, {equipment_settings.FILE: equipment})
+    _hash_files(h, functions)
     return h.hexdigest()
+
+
+def text_definition_digest(docs: dict[str, bytes], *, guided: bool = False) -> str:
+    """Hash the chosen text-test documents. Guided can run without generated Python."""
+    procedure, script = docs.get("procedure.json"), docs.get("test.py")
+    if procedure is None or (script is None and not guided):
+        return ""
+    return text_digest(procedure, script, functions_in(docs), docs.get(equipment_settings.FILE))
 
 
 def code_digest(files: dict[str, bytes]) -> str:
     """sha256 over a code test's files, each its name and its bytes, by name."""
     h = hashlib.sha256()
-    for name in sorted(files):
-        h.update(f"{name}\0{len(files[name])}\0".encode())
-        h.update(files[name])
+    _hash_files(h, files)
     return h.hexdigest()
 
 
-def code_files(project_root: Path, test: str) -> dict[str, Path]:
+def _hash_files(h, files: dict[str, bytes]) -> None:
+    for name in sorted(files):
+        h.update(f"{name}\0{len(files[name])}\0".encode())
+        h.update(files[name])
+
+
+def functions_in(docs: dict[str, bytes]) -> dict[str, bytes]:
+    """The ``functions/`` files among a test's documents *docs*, by their names."""
+    return {name: data for name, data in docs.items() if name.split("/", 1)[0] == FUNCTIONS}
+
+
+def code_files(project_root: Path, test: str, read: Reading) -> dict[str, Path]:
     """A code test's files by their names in its run folder: every file of ``tests/<test>/openhtf/``
     (``openhtf/test.py``, ``openhtf/helpers.py``…), then each ``functions/`` file they import, also
     through another one (``functions/power_phases.py``), read with ``ast`` and never run; never a
-    link, a dot-name or ``__pycache__``. ``{}`` without ``openhtf/test.py``."""
+    link, a dot-name or ``__pycache__``; its shared ``equipment.json`` when it has one. ``{}``
+    without ``openhtf/test.py``. *read*: the reading the files read and looked at on the way are
+    kept in (:class:`Reading`)."""
     root = Path(project_root)
     code = root / "tests" / test / test_format.CODE_DIR
-    if not (code / "test.py").is_file():
+    if not read.is_file(code / "test.py"):
         return {}
-    found = {f"{test_format.CODE_DIR}/{rel}": path for rel, path in tree_files(code)}
-    return {**found, **functions_imported(root, list(found.values()))}
+    found = {f"{test_format.CODE_DIR}/{rel}": path for rel, path in read.tree(code)}
+    settings = code.parent / equipment_settings.FILE
+    shared = {equipment_settings.FILE: settings} if read.is_file(settings) else {}
+    return {**found, **functions_imported(root, list(found.values()), read), **shared}
 
 
-def functions_imported(project_root: Path, sources: list[Path]) -> dict[str, Path]:
+def code_documents(project_root: Path, test: str, read: Reading | None = None) -> dict[str, bytes]:
+    """A code test's :func:`code_files`, each read once, by their names in its run folder. An
+    unreadable file raises OSError. *read*: the reading they are taken from (one holding files
+    just written gives them without reading them back); None: a new one."""
+    read = Reading() if read is None else read
+    found = code_files(project_root, test, read)
+    return {name: read.read(path) for name, path in found.items()}
+
+
+def text_documents(
+    project_root: Path,
+    test_dir: Path,
+    names: tuple[str, ...] = ("procedure.json", "test.py", equipment_settings.FILE),
+    read: Reading | None = None,
+) -> dict[str, bytes]:
+    """The documents *names* of the text test in *test_dir* that are there, then the
+    ``functions/`` files they run (:func:`text_functions`), by their names in a run folder; each
+    file read once, never stat'ed first (on a share each is a round trip). An unreadable file
+    raises OSError. *read*: as :func:`code_documents` takes it."""
+    read = Reading() if read is None else read
+    docs = {}
+    for name in names:
+        try:
+            docs[name] = read.read(test_dir / name)
+        except FileNotFoundError:  # not there
+            continue
+    functions = text_functions(project_root, test_dir, docs, read)
+    return {**docs, **{name: read.read(path) for name, path in functions.items()}}
+
+
+def text_functions(
+    project_root: Path,
+    test_dir: Path,
+    docs: dict[str, bytes],
+    read: Reading,
+) -> dict[str, Path]:
+    """The ``functions/`` files the text test in *test_dir* runs, by their names in a run folder:
+    those its ``test.py`` imports and those the ``Call`` steps of its ``procedure.json`` name,
+    each with what it imports (:func:`functions_imported`, :func:`functions_called`) — *docs*: its
+    documents' bytes, by their names (those it has), read through *read*: the reading the files
+    read and looked at on the way are kept in (:class:`Reading`)."""
+    found = {}
+    if "test.py" in docs:
+        found = functions_imported(project_root, [Path(test_dir) / "test.py"], read)
+    if "procedure.json" in docs:
+        found.update(functions_called(project_root, docs["procedure.json"], read))
+    return found
+
+
+@dataclass
+class Reading:
+    """One reading of a test's files (its documents, the ``functions/`` files they run): each
+    file read once (:meth:`read`), looked at once (:meth:`is_file`, :meth:`is_dir`) and each
+    folder listed once (:meth:`tree`) — on a share each is a round trip; a file found missing is
+    not tried again. Kept for that reading only: the next one reads them again. It may start
+    holding files just written (their bytes, by their paths: ``test_release.state``'s
+    *written*): those are never read nor looked at again, as files, never links."""
+
+    data: dict[Path, bytes] = field(default_factory=dict)
+    there: dict[Path, bool] = field(default_factory=dict)
+    folders: dict[Path, bool] = field(default_factory=dict)
+    missing: set[Path] = field(default_factory=set)
+    trees: dict[Path, list[tuple[str, Path]]] = field(default_factory=dict)
+    jsons: dict[bytes, Any] = field(default_factory=dict)
+
+    def read(self, path: Path) -> bytes:
+        """*path*'s bytes, read the first time they are asked. OSError when it cannot be read
+        (FileNotFoundError, again without a look, for one found missing)."""
+        if path in self.missing:
+            raise file_cache.not_found(path)
+        if path not in self.data:
+            try:
+                self.data[path] = path.read_bytes()
+            except FileNotFoundError:
+                self.missing.add(path)
+                raise
+        return self.data[path]
+
+    def parsed(self, data: bytes) -> Any:
+        """*data* (a ``procedure.json``'s bytes) parsed the first time it is asked, ValueError
+        when it does not parse: one object, shared, so no reader changes it."""
+        if data not in self.jsons:
+            self.jsons[data] = json.loads(data.decode("utf-8-sig"))
+        return self.jsons[data]
+
+    def is_file(self, path: Path) -> bool:
+        """Whether *path* is a file, a file read already being one, one found missing not."""
+        if path in self.missing:
+            return False
+        return path in self.data or self._look(self.there, path, Path.is_file)
+
+    def tree(self, folder: Path) -> list[tuple[str, Path]]:
+        """:func:`tree_files` of *folder*, listed the first time it is asked."""
+        if folder not in self.trees:
+            self.trees[folder] = tree_files(folder, files=self.data)
+        return self.trees[folder]
+
+    def files(self) -> FileCache:
+        """A cache answering what this reading read, and found missing, without the disk
+        (``file_cache.held``); any other file is read from disk."""
+        return file_cache.held(self.data, self.missing)
+
+    def is_dir(self, path: Path) -> bool:
+        """Whether *path* is a folder."""
+        return self._look(self.folders, path, Path.is_dir)
+
+    @staticmethod
+    def _look(known: dict[Path, bool], path: Path, ask: Callable[[Path], bool]) -> bool:
+        """*ask*(*path*), asked the first time only (*known*: the answers so far)."""
+        if path not in known:
+            known[path] = ask(path)
+        return known[path]
+
+
+def functions_imported(project_root: Path, sources: list[Path], read: Reading) -> dict[str, Path]:
     """The ``functions/`` files the Python files of *sources* import, also through another one,
     by their names in a run folder (``functions/power_phases.py``); read with ``ast``, never
-    run."""
+    run. *read*: the reading the files read and looked at on the way are kept in
+    (:class:`Reading`)."""
     functions = Path(project_root) / FUNCTIONS
     found: dict[str, Path] = {}
     todo = [path for path in sources if path.suffix == ".py"]
     while todo:
-        for path in _imported(todo.pop(), functions):
-            name = f"{FUNCTIONS}/{path.relative_to(functions).as_posix()}"
+        for path in _imported(todo.pop(), functions, read):
+            name = _run_name(functions, path)
             if name not in found:
                 found[name] = path
                 todo.append(path)
     return found
 
 
-def tree_files(folder: Path) -> list[tuple[str, Path]]:
-    """Every file under *folder* by its path under it, never through a link, a dot-name or
-    ``__pycache__``."""
+def functions_called(project_root: Path, procedure: bytes, read: Reading) -> dict[str, Path]:
+    """The ``functions/`` files the ``Call`` steps of a text test's ``procedure.json`` (its bytes)
+    name, those in blocks (``@FOR``, ``@IF``) too, by their names in a run folder —
+    ``power.power_up``: ``functions/power.py``; ``dsp.filters.lowpass``:
+    ``functions/dsp/filters.py``, ``dsp/__init__.py`` too —, then what they import
+    (:func:`functions_imported`). A Call is made by name at run time, so no import says it.
+    None when the file does not parse (its run says why it cannot load). *read*: the reading the
+    files read and looked at on the way are kept in (:class:`Reading`)."""
+    try:
+        parsed = read.parsed(procedure)
+    except ValueError:  # UnicodeDecodeError too
+        return {}
+    steps = parsed.get("steps") if isinstance(parsed, dict) else None
+    functions = Path(project_root) / FUNCTIONS
+    modules = [f.split(".")[:-1] for f in _called(steps if isinstance(steps, list) else [])]
+    found = _modules_files(functions, modules, read)
+    called = {_run_name(functions, path): path for path in found}
+    return {**called, **functions_imported(project_root, list(called.values()), read)}
+
+
+def _called(nodes: list) -> list[str]:
+    """The function names of the Call steps of a step list, those in blocks included (the
+    engine's ``function_catalog._calls`` walk)."""
     out = []
-    for at, dirs, names in os.walk(folder):
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        if node.get("op") == "call" and isinstance(node.get("function"), str):
+            out.append(node["function"])
+        for value in node.values():
+            if isinstance(value, list):
+                out += _called(value)
+    return out
+
+
+def _run_name(functions: Path, path: Path) -> str:
+    """The name in a run folder of *path*, a file of the project's *functions* folder."""
+    return f"{FUNCTIONS}/{path.relative_to(functions).as_posix()}"
+
+
+def tree_files(
+    folder: Path,
+    onerror: Callable[[OSError], None] | None = None,
+    files: Collection[Path] = (),
+) -> list[tuple[str, Path]]:
+    """Every file under *folder* by its path under it, never through a link, a dot-name or
+    ``__pycache__``. ``onerror``: called with a folder's listing error (``os.walk``'s; by
+    default that folder is skipped). *files*: paths known to be files (just written in place),
+    not asked whether they are links."""
+    out = []
+    for at, dirs, names in os.walk(folder, onerror=onerror):
         dirs[:] = [d for d in dirs if _kept(Path(at, d))]
         out += [
             (Path(at, n).relative_to(folder).as_posix(), Path(at, n))
             for n in names
-            if _kept(Path(at, n))
+            if _kept(Path(at, n), files)
         ]
     return sorted(out)
 
 
-def _kept(path: Path) -> bool:
-    return not (path.name.startswith(".") or path.name == "__pycache__" or paths.is_link(path))
+def _kept(path: Path, files: Collection[Path] = ()) -> bool:
+    """Not a dot-name, ``__pycache__`` or a link — one of *files* (a reading's: just written in
+    place, or kept already) is not asked again whether it is a link."""
+    return not (
+        path.name.startswith(".")
+        or path.name == "__pycache__"
+        or (path not in files and paths.is_link(path))
+    )
 
 
-def _imported(source: Path, functions: Path) -> list[Path]:
+def _imported(source: Path, functions: Path, read: Reading) -> list[Path]:
     """The ``functions/`` files *source* imports (``import power_phases``, ``from dsp.filters import
-    x``: ``dsp/__init__.py`` too); none when it does not parse (its run says why it cannot load)."""
-    try:
-        tree = ast.parse(source.read_bytes())
-    except (SyntaxError, ValueError):
-        return []
-    modules = []
-    for node in ast.walk(tree):
+    x``: ``dsp/__init__.py`` too; a ``functions/`` file's relative ``from . import calibration``
+    too, read against its package); none when it does not parse (its run says why it cannot
+    load). Read with ``ast`` in a child process (:mod:`.python_ast`): a 200-step test.py parsed
+    here held the GIL ~90 ms on the worker that reads a test's release state after each save,
+    and the window stalled. *read*: the reading it is part of (:class:`Reading`)."""
+    modules: list[list[str]] = []
+    for node in python_ast.imports(read.read(source)) or ():
         if isinstance(node, ast.Import):
-            modules += [alias.name for alias in node.names]
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            modules += [node.module, *(f"{node.module}.{alias.name}" for alias in node.names)]
+            modules += [alias.name.split(".") for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            base = _import_base(source, functions, node)
+            if base is None:
+                continue
+            modules.append(base)
+            modules += [[*base, alias.name] for alias in node.names if alias.name != "*"]
+    return _modules_files(functions, modules, read)
+
+
+def _import_base(source: Path, functions: Path, node: ast.ImportFrom) -> list[str] | None:
+    """The module a ``from … import`` of *source* imports from, as parts (``from .dsp import x``
+    in ``functions/power.py``'s package…); None when it names none in *functions*: a relative
+    import outside it, or past its top package."""
+    named = node.module.split(".") if node.module else []
+    if node.level == 0:
+        return named or None
+    try:  # a module's package is its folder, as is a package's (its __init__.py)
+        package = list(source.parent.relative_to(functions).parts)
+    except ValueError:
+        return None
+    if node.level - 1 >= len(package):  # a top-level module has no package to be relative to
+        return None
+    return [*package[: len(package) - (node.level - 1)], *named]
+
+
+def _modules_files(functions: Path, modules: list[list[str]], read: Reading) -> list[Path]:
+    """The files of the modules *modules* (each as parts, ``["dsp", "filters"]``) in
+    *functions*: each package's ``__init__.py`` on its way and the module's own ``.py``, those
+    that are there, each looked at once (*read*: ``from rules_packager_base import a, b, c``
+    names the same package for each name it imports), never under a folder that is not there
+    (``from rules_packager_base.test_helpers import x`` imports the bundle's package: there is no
+    ``functions/rules_packager_base/``). None for a name that is no dotted Python name (a Call's
+    comes from a file anyone may edit)."""
+    found = dict.fromkeys(p for parts in modules for p in _candidates(functions, parts, read))
+    return [p for p in found if read.is_file(p) and _kept(p, read.data)]
+
+
+def _candidates(functions: Path, parts: list[str], read: Reading) -> list[Path]:
+    """Where the files of the module *parts* would be in *functions* (:func:`_modules_files`),
+    in the folders that are there."""
+    if not parts or not all(part.isidentifier() for part in parts):
+        return []
     out = []
-    for module in modules:
-        parts = module.split(".")
-        for k in range(1, len(parts) + 1):
-            base = functions.joinpath(*parts[:k])
-            out += [
-                p
-                for p in (base.with_suffix(".py"), base / "__init__.py")
-                if p.is_file() and _kept(p)
-            ]
+    for k in range(1, len(parts) + 1):
+        base = functions.joinpath(*parts[:k])
+        if not read.is_dir(base.parent):
+            break
+        out.append(base.with_suffix(".py"))
+        if read.is_dir(base):
+            out.append(base / "__init__.py")
     return out
 
 
 def definition_sha256(project_root: Path, test: str) -> str:
-    """sha256 over ``tests/<test>/procedure.json`` + ``test.py`` bytes, in that
-    order — a code test's over its :func:`code_files`; ``""`` when a file is missing
-    (a code test's ``openhtf/test.py``) — nothing to hash, not an error."""
+    """Hash the documents in the test's folder, including its shared equipment settings.
+
+    A text test with settings can have a guided definition before its script is generated.
+    A code test needs ``openhtf/test.py``.
+    """
     test_dir = project_root / "tests" / test
     if test_format.active_format(test_dir) == test_format.CODE:
-        files = code_files(project_root, test)
-        return (
-            code_digest({name: path.read_bytes() for name, path in files.items()}) if files else ""
-        )
-    proc, script = test_dir / "procedure.json", test_dir / "test.py"
-    if not proc.is_file() or not script.is_file():
-        return ""
-    return text_digest(proc.read_bytes(), script.read_bytes())
+        files = code_documents(project_root, test)
+        return code_digest(files) if files else ""
+    docs = text_documents(project_root, test_dir)
+    return text_definition_digest(docs, guided=equipment_settings.FILE in docs)
 
 
-def bundle_used(bundle_dir: Path) -> BundleUsed:
-    """The bundle in *bundle_dir* (a project's ``bundle/``) as it is now. An unreadable folder
-    raises OSError."""
-    bundle = project_bundle.read_bundle_at(Path(bundle_dir))
-    if bundle is None:
-        return BundleUsed(None)
-    packages = bundle.manifest.get("python_packages")
-    return BundleUsed(
-        {"id": bundle.id, "version": bundle.version},
-        tuple(packages) if isinstance(packages, list) else (),
-    )
+def signed(ref: dict | None, modified: bool | None) -> dict | None:
+    """The bundle *ref* a run records, with ``"modified": true`` when its bundle did not match
+    its signature (*modified*, ``bundle_signature``); as it is otherwise — absent, never false."""
+    return {**ref, MODIFIED: True} if ref and modified else ref
 
 
 def read_start(
@@ -247,24 +487,40 @@ def read_start(
     the provenance of a run of them on *bundle* and how the project keeps a run's files: the
     bytes its documents were read with (:func:`_documents_now`). *chosen* (``run_choice``): the
     documents to run, read already — a release's run instead of the test's files, its
-    ``functions/`` files with it. An unreadable file raises OSError."""
-    docs, version, kept = _documents_now(project_root, test, chosen)
+    ``functions/`` files with it. The ``functions/`` files read with the documents are among the
+    start's files: what runs of them is what was fingerprinted. An unreadable file raises
+    OSError."""
+    from . import bench_inventory
+
+    chosen, version, kept = _documents_now(project_root, test, chosen)
+    docs = chosen.documents
     folder = Path(project_root) / "tests" / test
-    functions: dict[str, bytes] = {}
-    if chosen is not None and chosen.release is not None:  # nothing of the test's folder runs
+    functions = functions_in(docs)  # what it imports and Calls, read with the rest
+    release = chosen.release is not None
+    if release:  # nothing of the test's folder runs
         if "test.py" not in docs:
             raise FileNotFoundError(f"release v{chosen.release} of {test} holds no test.py")
         data, proc = docs["test.py"], docs.get("procedure.json")
-        functions = {n: b for n, b in docs.items() if n.split("/", 1)[0] == FUNCTIONS}
     else:
         data = _read_once(docs, "test.py", Path(script), folder)
         proc = _read_once(docs, "procedure.json", folder / "procedure.json", folder)
-    definition = text_digest(proc, data) if proc is not None else ""
-    runs, bench = _bench_copy(Path(script), data)
+    settings = bench_inventory.settings_from_documents(docs)
+    definition = (
+        text_digest(proc, data, functions, docs.get(equipment_settings.FILE))
+        if proc is not None
+        else ""
+    )
+    if settings is not None:
+        runs, bench = _structured_bench_copy(project_root, folder, data, proc, settings)
+    else:
+        runs, bench = _bench_copy(Path(script), data)
     return RunStart(
+        # its functions/ files as read here are written into the run, over the runner's snapshot
+        # of today's folder: one saved since never runs under this fingerprint and release
+        # label (a release's are the only ones its run holds)
         {SCRIPT_COPY: runs, **functions},
         SCRIPT_COPY,
-        _provenance(project_root, test, bundle, definition, bench, version, kept),
+        _provenance(project_root, test, bundle, definition, bench, version, kept, chosen.test_id),
     )
 
 
@@ -287,25 +543,31 @@ def read_code_start(
 ) -> RunStart:
     """A code test's :func:`code_files`, each read once, now, with the provenance of a run of them
     on *bundle*; *chosen* (``run_choice``): its files read already — a release's, for a run of
-    one. An unreadable file, or no ``openhtf/test.py``, raises OSError."""
-    from . import test_release  # it imports this module
+    one. An unreadable file, or no ``openhtf/test.py``, raises OSError. Its instruments: this PC's
+    rows for those files (``bench_inventory``); ``run_choice.CannotRun`` saying why when they cannot
+    be read (it does not load, a bad ``equipment.json``…): it never runs without them."""
+    from . import bench_inventory, run_choice, test_release  # they import this module
 
-    if chosen is not None:
-        files = dict(chosen.documents)
-    else:
-        files = {name: path.read_bytes() for name, path in code_files(project_root, test).items()}
+    test_id = None if chosen is None else chosen.test_id
+    files = code_documents(project_root, test) if chosen is None else dict(chosen.documents)
     if test_format.CODE_SCRIPT not in files:
         raise FileNotFoundError(f"tests/{test}/{test_format.CODE_SCRIPT} is missing")
-    # A code test's documents are its files: its state is read from the bytes that run.
-    now = test_release.state_of(Path(project_root), test, test_format.CODE, files)
-    kept = {} if now.held else dict(files)
-    definition = code_digest(files)
-    script = Path(project_root, "tests", test, test_format.CODE_SCRIPT)
-    files[test_format.CODE_SCRIPT], bench = _bench_copy(script, files[test_format.CODE_SCRIPT])
+    # its state read from the bytes that run, against the releases *chosen* was read with
+    releases = None if chosen is None else chosen.releases
+    if releases is None and test_id is not None:
+        releases = test_release.releases_by_id(project_root, test_id)
+    now = test_release.state_of(Path(project_root), test, test_format.CODE, files, releases)
+    kept, definition = ({} if now.held else dict(files)), code_digest(files)
+    try:
+        rows = bench_inventory.for_code_documents(project_root, test, files)
+    except OSError as exc:  # its start says why, never "has no instrument" from the run
+        raise run_choice.CannotRun(f"its instruments could not be read: {exc}") from exc
+    bench = bench_inventory.constants(rows, project_root=project_root, local_only=True, code=True)
     return RunStart(
         files,
         test_format.CODE_SCRIPT,
-        _provenance(project_root, test, bundle, definition, bench, now.run_fields, kept),
+        _provenance(project_root, test, bundle, definition, bench, now.run_fields, kept, test_id),
+        rows,
     )
 
 
@@ -318,7 +580,36 @@ def _bench_copy(script: Path, data: bytes) -> tuple[bytes, dict]:
     except UnicodeDecodeError:
         return data, {}
     runs = bench_values.effective_source(script, text)
-    return (data if runs == text else runs.encode("utf-8")), bench_values.used(runs)
+    used = bench_values.used(runs, bench_values.device_context(script, runs))
+    return (data if runs == text else runs.encode("utf-8")), used
+
+
+def _structured_bench_copy(
+    project_root: Path,
+    test_dir: Path,
+    data: bytes,
+    procedure: bytes | None,
+    settings: dict,
+) -> tuple[bytes, dict]:
+    """Apply the resolved inventory of the selected definition to its generated code."""
+    from . import bench_inventory, pack_extractors
+
+    doc = pack_extractors.procedure_from_bytes(procedure)
+    if not isinstance(doc, dict):
+        raise OSError("the procedure could not be read for the equipment settings")
+    source = data.decode("utf-8")
+    rows = bench_inventory.for_documents(
+        project_root,
+        test_dir,
+        doc,
+        settings,
+        procedure_sha256=bench_inventory.generated_sha256(source),
+    )
+    constants = bench_inventory.constants(rows, project_root=project_root)
+    bench_inventory.verify_rendered(project_root, source, rows)
+    result = bench_values.apply_constants(source, constants, strict=True)
+    bench = bench_inventory.constants(rows, local_only=True, project_root=project_root)
+    return result.encode("utf-8"), bench
 
 
 def _provenance(
@@ -329,11 +620,12 @@ def _provenance(
     bench: dict,
     version: tuple[int | None, bool],
     kept: dict[str, bytes],
+    test_id: str | None,
 ) -> RunProvenance:
     """A run of *test* starting now on *bundle*: its definition's hash, how the project keeps
     a run's files, the bench values it runs with, the test's release *version* read with them
     (``(test_version, test_version_edited)``), the documents it keeps (*kept*) and the test's
-    hidden id (:func:`test_id_of`)."""
+    hidden id *test_id* read with them (None: read now, :func:`test_id_of`)."""
     return RunProvenance(
         test,
         bundle.ref,
@@ -344,25 +636,28 @@ def _provenance(
         bench,
         *version,
         kept,
-        test_id_of(project_root, test),
+        test_id_of(project_root, test) if test_id is None else test_id,
     )
 
 
 def _documents_now(
     project_root: Path, test: str, chosen: ToRun | None = None
-) -> tuple[dict[str, bytes], tuple[int | None, bool], dict[str, bytes]]:
-    """*test*'s documents read once, now (``test_release.documents``; *chosen*'s, read already),
-    the release fields a run of them records (``(test_version, test_version_edited)``,
-    ``State.run_fields``) and the documents it keeps: every one for a draft, none when a release
-    file holds them. An unreadable file raises OSError."""
-    from . import test_release  # it imports this module
+) -> tuple[ToRun, tuple[int | None, bool], dict[str, bytes]]:
+    """What a run of *test* runs — *chosen* (read already), else its files read once, now
+    (``run_choice.files``, with its id) —, the release fields a run of them records
+    (``(test_version, test_version_edited)``, ``State.run_fields``: against the releases
+    *chosen* was read with, else read now) and the documents it keeps: every one for a draft,
+    none when a release file holds them. An unreadable file raises OSError."""
+    from . import run_choice, test_release  # they import this module
 
-    if chosen is not None:
-        fmt, docs = chosen.fmt, chosen.documents
-    else:
-        fmt, docs = test_release.documents(Path(project_root), test)
-    now = test_release.state_of(Path(project_root), test, fmt, docs)
-    return docs, now.run_fields, ({} if now.held else docs)
+    root = Path(project_root)
+    if chosen is None:
+        chosen = run_choice.files(root, test)
+    releases = chosen.releases
+    if releases is None and chosen.test_id is not None:
+        releases = test_release.releases_by_id(root, chosen.test_id)
+    now = test_release.state_of(root, test, chosen.fmt, chosen.documents, releases)
+    return chosen, now.run_fields, ({} if now.held else chosen.documents)
 
 
 def keep_documents(run_dir: Path, prov: RunProvenance) -> None:
@@ -387,12 +682,51 @@ def role(name: str) -> str:
     return DEFINITION if name.split("/", 1)[0] == DEFINITION else ""
 
 
+class BadRunName(ValueError):
+    """A file name that is no file inside a run's folder (:func:`run_file`)."""
+
+
+def run_file(run_dir: Path, name: str, folder: str = "") -> Path:
+    """Where the file *name* (``functions/dsp/filters.py``: ``/``-separated, relative) goes in
+    *run_dir* — under *run_dir*/*folder* when *folder* is given. A name with a backslash, a
+    drive or a colon, absolute, with an empty, ``.`` or ``..`` part, or reaching outside that
+    folder once resolved (a link on its way) raises :class:`BadRunName`: a release's names come
+    from a file anyone may edit, and Windows reads ``..\\x`` or ``C:x`` as a way out."""
+    parts = name.split("/")
+    bad = (
+        not name
+        or any(c in name for c in "\\:\0")
+        or PureWindowsPath(name).anchor
+        or any(part in ("", ".", "..") for part in parts)
+        or (folder and (parts[0] != folder or len(parts) < 2))
+    )
+    refused = BadRunName(f"{name!r} is no file of a run's {folder or 'folder'}")
+    if bad:
+        raise refused
+    root = Path(run_dir).resolve()
+    path = root.joinpath(*parts).resolve()
+    if not path.is_relative_to(root / folder if folder else root) or path == root / folder:
+        raise refused
+    return path
+
+
+def write_run_file(run_dir: Path, name: str, data: bytes, folder: str = "") -> None:
+    """*data* written as the run's file *name* (:func:`run_file`), all or nothing, over a file
+    already there even when it is read-only. A bad name raises :class:`BadRunName`, a failed
+    write OSError: what runs is never left half-written or someone else's."""
+    path = run_file(run_dir, name, folder)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file() and not os.access(path, os.W_OK):
+        os.chmod(path, path.stat().st_mode | stat.S_IWRITE)
+    atomic_write.write_bytes(path, data)
+
+
 def write_copy(run_dir: Path, start: RunStart) -> Path:
-    """The copy of *start*'s files that runs, in the run's own folder; the one that runs."""
+    """The copy of *start*'s files that runs, in the run's own folder; the one that runs. A name
+    that is no file of the run raises :class:`BadRunName`, a file that cannot be written OSError
+    (:func:`write_run_file`): the run does not start."""
     for name, data in start.files.items():
-        path = Path(run_dir, name)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        write_run_file(run_dir, name, data)
     return Path(run_dir, start.entry)
 
 
@@ -421,12 +755,29 @@ def app_version() -> str:
         return ""
 
 
-def for_run(project_root: Path | None, test: str, chosen: ToRun | None = None) -> RunProvenance:
+def for_run(
+    project_root: Path | None,
+    test: str,
+    chosen: ToRun | None = None,
+    known_bundle: Any = project_bundle.UNREAD,
+    files: FileCache | None = None,
+    config: dict | None = None,
+    *,
+    bench_snapshot: dict | None = None,
+) -> RunProvenance:
     """What a run of ``test`` is produced by, right now — for a run saved with no
-    :func:`read_start` behind it (a guided run's save); *chosen* (``run_choice``): the documents
-    it runs, read already (a release's for a run of one). ``project_root=None`` (a store with no
+    :func:`read_start` behind it (a guided run's, read off the GUI thread as it opens); *chosen*
+    (``run_choice``): the documents it runs, read already with the test's id (a release's for a
+    run of one), else the test's files read now. Its
+    bundle is checked against its signature (:func:`signed`): it may hash the bundle, so never
+    on a GUI thread. ``project_root=None`` (a store with no
     project, e.g. today's FTPS backend) carries no bundle, no definition hash and no test id;
-    the app version is independent of the project and is always attempted.
+    the app version is independent of the project and is always attempted. *known_bundle*:
+    the project's bundle when the caller read it already (None: it has none). *files*: the
+    caller's reading (``file_cache``) a release's run reads the test's script through
+    (:func:`_bench_values`); *config*: the project's ``config.json`` as the caller read it (None:
+    read now). *bench_snapshot*: the effective bench values already resolved for a guided
+    run, including an empty bench. Its procedure can run without a generated script.
 
     Never fails the commit it is part of: a project folder that cannot be read at
     this moment (a share that flickers) leaves the bundle and the definition hash
@@ -435,26 +786,33 @@ def for_run(project_root: Path | None, test: str, chosen: ToRun | None = None) -
     bench: dict = {}
     version: tuple[int | None, bool] = (None, False)
     kept: dict[str, bytes] = {}
-    test_id = ""
+    test_id: str | None = ""
     if project_root:
-        test_id = test_id_of(project_root, test)
+        test_id = None if chosen is None else chosen.test_id
         try:
-            bundle = bundle_used(project_bundle.project_bundle_path(project_root))
-            _docs, version, kept = _documents_now(project_root, test, chosen)
-            definition = (
-                _fingerprint(chosen)
-                if chosen is not None
-                else definition_sha256(project_root, test)
+            bundle = (
+                bundle_used(project_bundle.project_bundle_path(project_root))
+                if known_bundle is project_bundle.UNREAD
+                else used_of(known_bundle)
             )
-            script = test_format.script(Path(project_root) / "tests" / test)
-            if script.is_file():
-                bench = _bench_copy(script, script.read_bytes())[1]
+            modified = bundle_signature.modified(Path(project_root))
+            bundle = BundleUsed(signed(bundle.ref, modified), bundle.python_packages)
+            chosen, version, kept = _documents_now(project_root, test, chosen)
+            test_id = chosen.test_id
+            definition, bench = _guided_definition(
+                project_root, test, chosen, files, bench_snapshot
+            )
         except OSError as exc:
             log.warning(
                 "Provenance of %s not recorded, the project folder did not answer: %s", test, exc
             )
             bundle, definition, bench, version, kept = BundleUsed(None), "", {}, (None, False), {}
-        attachments = config_manager.read_attachments(Path(project_root) / "config")
+        if test_id is None:  # not read with its files
+            test_id = test_id_of(project_root, test)
+        if config is None:
+            attachments = config_manager.read_attachments(Path(project_root) / "config")
+        else:
+            attachments = config_manager.attachments_in(config)
     return RunProvenance(
         test,
         bundle.ref,
@@ -466,6 +824,41 @@ def for_run(project_root: Path | None, test: str, chosen: ToRun | None = None) -
         *version,
         kept,
         test_id,
+    )
+
+
+def _guided_definition(
+    root: Path, test: str, chosen: ToRun, files: FileCache | None, snapshot: dict | None
+) -> tuple[str, dict]:
+    from . import bench_inventory, pack_extractors
+
+    folder = Path(root) / "tests" / test
+    if chosen.fmt != test_format.CODE:
+        settings = bench_inventory.settings_from_documents(chosen.documents)
+        if snapshot is not None:
+            return text_definition_digest(chosen.documents, guided=True), dict(snapshot)
+        if settings is not None:
+            document = pack_extractors.procedure_from_bytes(chosen.documents.get("procedure.json"))
+            if document is None:
+                raise OSError("the procedure could not be read for the equipment settings")
+            rows = bench_inventory.for_documents(root, folder, document, settings)
+            bench = bench_inventory.constants(rows, project_root=root, local_only=True)
+            return text_definition_digest(chosen.documents, guided=True), bench
+    return _fingerprint(chosen), _bench_values(folder, chosen, files)
+
+
+def _bench_values(test_dir: Path, chosen: ToRun, files: FileCache | None) -> dict:
+    """The bench values a run of *chosen* runs with on this PC: those of the test's script, this
+    PC's values written in — as *chosen* read it with the test's files; for a release's run, the
+    test's script of the release's format, read now through *files* ({} without one)."""
+    name = test_format.CODE_SCRIPT if chosen.fmt == test_format.CODE else "test.py"
+    script = test_dir / name
+    if chosen.release is None:
+        data = chosen.documents.get(name)
+        return {} if data is None else _bench_copy(script, data)[1]
+    text = bench_values.read_text(script, files) if file_cache.exists(script, files) else None
+    return (
+        {} if text is None else bench_values.used(text, bench_values.device_context(script, text))
     )
 
 
@@ -482,7 +875,8 @@ def results_fields(prov: RunProvenance, operator: str = "") -> dict:
     ``test_version`` and
     ``test_version_edited`` (true only), ``app_version``, the ``operator`` and the
     ``bench_values`` it ran with (``{constant: value}``), each only when known — the manifest's
-    values, so the result file alone says what produced it, and on which addresses. A project
+    values, so the result file alone says what produced it, and on which addresses (the bundle's
+    ``modified`` with it, :func:`signed`). A project
     that keeps a run in one file also keeps there the documents a draft ran with
     (``definition``: ``{name: text}``, ``{"base64": …}`` for one that is no UTF-8 text)."""
     from . import test_release  # it imports this module
@@ -525,8 +919,7 @@ def _number(fields: dict) -> int | None:
 
 def version_flags(fields: dict, current: int | None) -> list[str]:
     """Why a run's version needs a word: :data:`EDITED` (the bytes that ran are not that
-    release's: a draft from it, or a hand edit before releases), :data:`OLDER` (the test is at a
-    later number *current* now)."""
+    release's: a draft from it), :data:`OLDER` (the test is at a later number *current* now)."""
     number = _number(fields)
     if number is None:
         return []
@@ -536,19 +929,21 @@ def version_flags(fields: dict, current: int | None) -> list[str]:
     return flags
 
 
-def report_fields(result: dict | None, current: int | None = None) -> dict[str, str]:
+def report_fields(result: dict | None, current: int | None = None) -> dict[str, str | bool]:
     """What a run's record (``metadata.procedo``) recorded, as the report template's per-test
-    keys (``bundle_name``, ``bundle_version``, ``procedure_fingerprint`` — the first 8
+    keys (``bundle_name``, ``bundle_version``, ``bundle_modified`` — true when the run's bundle
+    did not match its signature, :func:`signed` —, ``procedure_fingerprint`` — the first 8
     characters of ``procedure_fingerprint_full``, the definition's sha256 —, ``test_version``,
     the test's version number, and ``test_version_note``, ``older version`` and/or ``edited``
-    with *current* the test's number now); each ``""`` for a run that recorded none of it
-    (OpenHTF's own JSON, a test with no result)."""
+    with *current* the test's number now); each ``""`` (``bundle_modified`` false) for a run that
+    recorded none of it (OpenHTF's own JSON, a test with no result)."""
     found = run_record.procedo(result or {})
     bundle = found.get("bundle") or {}
     digest = found.get("definition_sha256") or ""
     return {
         "bundle_name": bundle.get("id", ""),
         "bundle_version": bundle.get("version", ""),
+        "bundle_modified": bundle.get(MODIFIED) is True,
         "procedure_fingerprint": digest[:8],
         "procedure_fingerprint_full": digest,
         "test_version": str(found.get("test_version") or ""),
@@ -562,33 +957,42 @@ def record_in_results(
     fields: Callable[[], dict],
     header: dict | None = None,
     inline: Collection[str] = (),
-) -> None:
+    sha1: Mapping[str, str] | None = None,
+) -> bytes | None:
     """Adds ``fields()`` to the ``metadata.procedo`` of ``<run_dir>/results.json`` and ``header``
-    (OpenHTF's own run keys: ``dut_id``, ``station_id``) to the record, and puts each of its
-    attachments whose file is one of ``inline`` (the run's files, by their ``/`` path in it)
-    inside it (``run_record.inlined``), that file then removed — the one rewrite of a result
-    file after its run. Nothing without that file or with nothing to add; a results file (or a
-    field, or a file to put inside) that cannot be read or written is logged as ``what`` not
-    recorded and left as it is, its files with it."""
+    (OpenHTF's own run keys: ``dut_id``, ``station_id``) to the record, gives each attachment
+    whose file *sha1* names (``{file: sha1}``, its PNG pictures as stored) that ``sha1``
+    (``run_record.with_sha1``), and puts each of its attachments whose file is one of ``inline``
+    (the run's files, by their ``/`` path in it) inside it (``run_record.inlined``), that file
+    then removed — the one rewrite of a result file after its run. Nothing without that file or
+    with nothing to add; a results file (or a field, or a file to put inside) that cannot be read
+    or written is logged as ``what`` not recorded and left as it is, its files with it. Returns
+    the bytes the result file holds after it when it read the file (the caller's manifest takes
+    them instead of reading the file again), else ``None``."""
     run_dir = Path(run_dir)
     results = run_dir / RESULT_FILE
     if not results.is_file():
-        return
+        return None
+    held = None
     embedded: list[str] = []
     try:
         added, header = fields(), {k: v for k, v in (header or {}).items() if v}
-        if added or header or inline:
-            data = json.loads(results.read_text(encoding="utf-8"))
+        if added or header or inline or sha1:
+            held = results.read_bytes()
+            data = json.loads(held)
             record = {**(run_record.with_procedo(data, added) if added else data), **header}
+            if sha1:
+                record = run_record.with_sha1(record, sha1)
             if inline:
                 record, embedded = run_record.inlined(
                     record, lambda f: _run_file(run_dir, f) if f in inline else None
                 )
             if record != data:  # a record that holds them already is left byte for byte
-                atomic_write.write_json(results, record)
+                held = atomic_write.json_text(record).encode("utf-8")
+                atomic_write.write_bytes(results, held)
     except (OSError, ValueError, TypeError, AttributeError) as exc:  # results.json holds no object
         log.warning("%s not recorded in %s: %s", what, results, exc)
-        return
+        return None
     for name in embedded:  # inside the record now: never kept twice
         path = plain_file(run_dir, name)  # proved again right before the removal
         try:
@@ -598,6 +1002,7 @@ def record_in_results(
                 raise OSError("it is no longer a plain file of the run")
         except OSError as exc:
             log.warning("%s is inside %s and stays beside it too: %s", name, results, exc)
+    return held
 
 
 def _run_file(run_dir: Path, name: str) -> bytes | None:

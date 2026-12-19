@@ -1,4 +1,6 @@
-"""Word export engine — sidecar management, context building, template rendering.
+"""Word export engine — sidecar management, context building, template rendering — and the
+bytes every storage writes a report's record, an export's metadata and a draft in
+(:data:`RECORD_BYTES`).
 
 Each exported .docx gets a companion <filename>.meta.json sidecar stored in the
 same folder.  The sidecar holds document-level metadata (title, revision history,
@@ -8,14 +10,23 @@ regenerated from the live procedure JSON files every time.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import logging
 import os
+import re
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from . import project_local_state
+from . import record_json
+from .board_images import VIEWS, BoardArchive
 from .board_netlist import location_label
+
+if TYPE_CHECKING:
+    from .export_packages import ExportPackage
+    from .export_wording import Wording
 
 log = logging.getLogger(__name__)
 
@@ -36,12 +47,10 @@ def sidecar_path_for(output_path: Path) -> Path:
 
 def create_default_sidecar(schema: dict | None = None) -> dict:
     """Return defaults materialized from *schema* (default: the built-in
-    report schema — unchanged for legacy / editor callers)."""
+    report schema)."""
     from .report_schema import load_builtin_schema, materialize_defaults
 
-    defaults = materialize_defaults(schema if schema is not None else load_builtin_schema())
-    defaults["template_path_override"] = ""
-    return defaults
+    return materialize_defaults(schema if schema is not None else load_builtin_schema())
 
 
 def load_sidecar(path: Path, *, schema: dict | None = None) -> dict:
@@ -50,15 +59,16 @@ def load_sidecar(path: Path, *, schema: dict | None = None) -> dict:
     *schema*, when given, materializes those defaults from that report-package
     schema instead of the built-in one (``None`` keeps today's behavior for
     the editor / Word paths)."""
-    if path.exists():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            # Merge with defaults so new keys are always present
-            merged = create_default_sidecar(schema=schema)
-            merged.update(data)
-            return merged
-        except Exception:
-            log.warning("Could not parse sidecar %s — using defaults", path)
+    try:  # no look first: the caller mostly looked already (the export's place)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        # Merge with defaults so new keys are always present
+        merged = create_default_sidecar(schema=schema)
+        merged.update(data)
+        return merged
+    except FileNotFoundError:
+        pass
+    except Exception:
+        log.warning("Could not parse sidecar %s — using defaults", path)
     return create_default_sidecar(schema=schema)
 
 
@@ -70,6 +80,24 @@ def text_file_bytes(text: str) -> bytes:
 def sidecar_bytes(data: dict) -> bytes:
     """The sidecar file :func:`save_sidecar` writes, as bytes (for the evidence store)."""
     return text_file_bytes(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+#: A record or a draft in the bytes the app writes it, each kind's bytes defined once: a report's
+#: record (``run_report``, :mod:`record_json`'s form), an export's metadata (:func:`sidecar_bytes`)
+#: and a draft (``result_annotations.save_global_draft``); every storage's cache writes them back
+#: so. Store then read back gives those bytes back on the same OS (the writing PC's newlines:
+#: :func:`text_file_bytes`).
+RECORD_BYTES: dict[str, Callable[[Any], bytes]] = {
+    "report": lambda data: text_file_bytes(record_json.dumps(data, indent=2)),
+    "export": sidecar_bytes,
+    "draft": lambda data: text_file_bytes(json.dumps(data, indent=2)),
+}
+
+
+def report_bytes(html: str, json_report: dict[str, Any]) -> tuple[bytes, bytes]:
+    """A report's page and its record in the bytes the app writes them (``RECORD_BYTES["report"]``),
+    in the writing PC's newlines."""
+    return text_file_bytes(html), RECORD_BYTES["report"](json_report)
 
 
 def save_sidecar(path: Path, data: dict) -> None:
@@ -86,97 +114,18 @@ def save_sidecar(path: Path, data: dict) -> None:
 # ---------------------------------------------------------------------------
 
 
-def get_project_template(
-    project_path: Path | None = None,
-    sidecar: dict | None = None,
-) -> Path | None:
-    """Resolve the Word export template.
-
-    Priority:
-    1. Per-export override from sidecar (``template_path_override``).
-    2. The default docx export package's template
-       (``export_packages.get_default_export_package(kind="docx")``: stored
-       project default -> built-in Word package -> first discovered). A stored
-       markdown default never resolves here — the ``kind`` filter skips it.
+def get_project_template(project_path: Path | None = None) -> Path | None:
+    """The project's default Word export template: the default docx export
+    package's (``export_packages.get_default_export_package(kind="docx")``:
+    stored project default -> built-in Word package -> first discovered). A
+    stored markdown default never resolves here — the ``kind`` filter skips it.
 
     Returns ``None`` if no docx package is discoverable at all.
     """
-    # 1. per-export override — honored only for an existing .docx file: every
-    # consumer of this resolver renders docx, so a sidecar must not hand it a
-    # .md.j2 (or arbitrary) path.
-    if sidecar:
-        override = sidecar.get("template_path_override", "")
-        if override:
-            p = Path(override)
-            if p.is_file() and p.suffix.lower() == ".docx":
-                return p
-            log.warning(
-                "Ignoring template override %s (missing or not .docx) — "
-                "falling back to package resolution",
-                override,
-            )
-
-    # 2. default export package (project tier, else app builtin)
     from procedo.core import export_packages
 
     pkg = export_packages.get_default_export_package(project_path, kind="docx")
     return pkg.template_path if pkg is not None else None
-
-
-def get_template_schema(template_path: Path) -> dict:
-    """Load the report-package schema that belongs to *template_path*
-    (``<stem>.schema.json`` or ``schema.json`` beside it, bound by its
-    ``template`` key). Legacy templates without one use the built-in schema.
-    Raises ``SchemaError`` only for a present-but-malformed sibling.
-    """
-    from .report_schema import load_schema_for_template
-
-    return load_schema_for_template(template_path)
-
-
-# ---------------------------------------------------------------------------
-#  Image resolution
-# ---------------------------------------------------------------------------
-
-
-def _resolve_image(
-    project_root: Path,
-    component: str,
-    pin: int | str | None,
-    variant: str,
-) -> Path | None:
-    """Find a cached image in the machine-local ``.media_cache/<variant>/images/``."""
-    cache = project_local_state.media_cache_dir(project_root)
-    cache_dir = cache / variant / "images" if cache is not None else None
-    if cache_dir is None or not cache_dir.is_dir():
-        return None
-
-    candidates: list[str] = []
-    if pin is not None:
-        candidates.append(f"{component}_pad{pin}.png")
-        candidates.append(f"{component}_{pin}.png")
-    candidates.append(f"{component}.png")
-
-    for filename in candidates:
-        path = cache_dir / filename
-        if path.is_file():
-            return path
-    return None
-
-
-def _count_uncached_images(project_root: Path, all_media_refs: list[dict]) -> tuple[int, int]:
-    """Return *(total, uncached)* counts for the given media refs."""
-    total = 0
-    uncached = 0
-    for ref in all_media_refs:
-        component = ref.get("component", "")
-        pin = ref.get("pin")
-        if not component:
-            continue
-        total += 1
-        if not _resolve_image(project_root, component, pin, "zoomed"):
-            uncached += 1
-    return total, uncached
 
 
 # ---------------------------------------------------------------------------
@@ -187,24 +136,30 @@ def _count_uncached_images(project_root: Path, all_media_refs: list[dict]) -> tu
 def _collect_all_media_refs(
     procedures: list,
     project_root: Path | None = None,
+    wording: Wording | None = None,
 ) -> list[dict]:
     """Collect every media ref dict across all procedures' steps + expected.
 
-    Phase 6.2d: pulls through pack_extractors so the JSON shape is
-    owned by the active rules pack. Returns a flat list of
+    Pulls through pack_extractors so the JSON shape is owned by the
+    active rules pack. Returns a flat list of
     ``{component, pin, caption}`` dicts (the shape the downstream
     image-generation pre-flight consumes). Skips media items without
-    a component since those can't drive image lookup.
+    a component since those can't drive image lookup. *procedures* are
+    :func:`documents_to_export`'s, and *wording* the one given there: the rows it checked are
+    kept and read again here, the engine never asked a second time.
     """
     from procedo.core import pack_extractors
 
-    pack_extractors.prime_export_rows(list(procedures), project_path=project_root)
     refs: list[dict] = []
     for proc in procedures:
         items: list = []
-        for step in pack_extractors.extract_export_steps(proc, project_path=project_root):
+        for step in pack_extractors.extract_export_steps(
+            proc, project_path=project_root, wording=wording
+        ):
             items.extend(step.media)
-        for cond in pack_extractors.extract_export_expected(proc, project_path=project_root):
+        for cond in pack_extractors.extract_export_expected(
+            proc, project_path=project_root, wording=wording
+        ):
             items.extend(cond.media)
         for m in items:
             if not m.component:
@@ -321,20 +276,6 @@ def _compute_total_equipment(
     return _build_equipment_list(merge_equipment_requirements(items))
 
 
-def compressed_png(data: bytes) -> bytes:
-    """*data* re-saved as a zlib-compressed PNG (lossless), when that is smaller.
-    Some instruments write their screenshots uncompressed (~1.8 MB for a
-    1024x600 scope capture, ~60 KB once compressed)."""
-    import io
-
-    from PIL import Image  # lazy, like _jpeg_descriptor
-
-    out = io.BytesIO()
-    with Image.open(io.BytesIO(data)) as im:
-        im.save(out, "PNG")
-    return out.getvalue() if out.tell() < len(data) else data
-
-
 _JPEG_MAX_WIDTH = 900  # px \u2014 measured on real cache renders: q88@900px with
 _JPEG_QUALITY = 88  # subsampling=0 is ~32% of the PNG bytes; a ~10% target
 #                        needs 600px + q80 + subsampling=2 (softer, ~200 DPI)
@@ -366,13 +307,13 @@ def _jpeg_descriptor(img_path: Path):
 
 def _build_media_list(
     media_items: tuple,
-    project_root: Path | None,
+    odb: BoardArchive | None,
     doc,
     jpeg: bool = True,
 ) -> list[dict]:
     """Build list of media dicts for one step / expected condition.
 
-    Phase 6.2d: takes a tuple of pack-domain ``MediaRef`` objects
+    Takes a tuple of pack-domain ``MediaRef`` objects
     (attribute access \u2014 ``.type``, ``.caption``, ``.component``,
     ``.pin``) rather than raw JSON dicts. The pack owns the JSON
     shape; this function only knows the stable domain.
@@ -396,10 +337,10 @@ def _build_media_list(
         built_caption = location_label(component, pin)
         entry: dict[str, Any] = {"caption": built_caption or m.caption or ""}
 
-        if project_root and component:
-            for variant in ("wide", "zoomed"):
-                img_path = _resolve_image(project_root, component, pin, variant)
-                if img_path and img_path.is_file():
+        if component:
+            pictures = odb.pictures(component, pin) if odb is not None else (None, None)
+            for variant, img_path in zip(VIEWS, pictures, strict=True):
+                if img_path:
                     try:
                         descriptor = _jpeg_descriptor(img_path) if jpeg else str(img_path)
                         entry[f"{variant}_image"] = InlineImage(doc, descriptor, width=Mm(75))
@@ -495,20 +436,29 @@ def _fill_sections(
 
 def build_template_context(
     sidecar: dict,
-    procedures: list,
+    procedures: list[tuple[str, Any]],
     project_root: Path | None,
     doc,
     schema: dict | None = None,
+    odb: BoardArchive | None = None,
+    wording: Wording | None = None,
 ) -> dict:
     """Merge sidecar metadata with fresh test procedure data.
 
+    *procedures* are ``(test folder's name, document)``, the documents from
+    :func:`documents_to_export`: the rows it checked are the ones written. The folder's name
+    places a test in its group; its procedure's id, which two tests may share, is only shown.
     *doc* is the ``DocxTemplate`` instance (needed for ``InlineImage``).
-    *project_root* is the project's root directory (for image resolution).
+    *project_root* is the project's root directory; *odb* its board archive as the pictures
+    were drawn from it (None: no pictures). *wording*: as given to
+    :func:`documents_to_export`; the template's ``steps_as_sentences`` says whether there is
+    one.
     The sidecar's ``include_images`` (see :func:`images_included`) decides
     whether steps carry media at all, its ``alphabetical_order`` (see
     :func:`alphabetical_order`) whether tests are sorted by id, its
-    ``show_titles`` (see :func:`titles_shown`) whether headings carry the title; its ``jpeg_images`` (absent = True;
-    engine-owned, not a schema field) selects JPEG re-encoding of them.
+    ``show_titles`` (see :func:`titles_shown`) whether headings carry the title; its
+    ``jpeg_images`` (absent = True; engine-owned, not a schema field) selects JPEG re-encoding
+    of the pictures.
     """
     from procedo.core import pack_extractors
 
@@ -516,18 +466,13 @@ def build_template_context(
     images = images_included(sidecar)
     show_titles = titles_shown(sidecar)
 
-    # One batched project-venv call renders every procedure's export
-    # rows up front; the per-procedure calls below then hit the cache.
-    pack_extractors.prime_export_rows(list(procedures), project_path=project_root)
+    def media(row: Any) -> list:
+        return _build_media_list(row.media, odb, doc, jpeg=jpeg) if images else []
 
     tests = []
-    for idx, proc in enumerate(procedures, start=1):
-        # Phase 6.2c: read id / description / requirement via the pack's
-        # extract_meta extractor. v2.0.1 puts `requirement` under
-        # `meta.requirement` (not top-level) \u2014 the legacy
-        # `proc.get("requirement", "")` always returned "" on v2.0.1
-        # procedures. Dropped `name` (no such field in v2.0.1) \u2014 it
-        # was always "" too.
+    for idx, (_name, proc) in enumerate(procedures, start=1):
+        # id / description / requirement via the pack's extract_meta
+        # extractor (`requirement` is under `meta.requirement`).
         meta = pack_extractors.extract_meta(proc, project_path=project_root)
         # The extractor returns a ProcedureMeta or None (latter only
         # when no pack is registered, which is a degenerate state).
@@ -549,8 +494,6 @@ def build_template_context(
                     project_path=project_root,
                 ),
             ),
-            "steps": [],
-            "expected": [],
         }
 
         # Build display heading \u2014 just the id (v2.0.1 has no separate
@@ -566,34 +509,25 @@ def build_template_context(
         # procedure_text.md. Row idx is the canonical step number
         # ("" for @-macro lines); older wheels fall back to the flat
         # per-step view inside the wrapper.
-        for step in pack_extractors.extract_export_steps(proc, project_path=project_root):
-            test_entry["steps"].append(
-                {
-                    "idx": step.idx,
-                    "text": step.text,
-                    "media": _build_media_list(step.media, project_root, doc, jpeg=jpeg)
-                    if images
-                    else [],
-                }
-            )
-
-        for cond in pack_extractors.extract_export_expected(proc, project_path=project_root):
-            test_entry["expected"].append(
-                {
-                    "text": cond.text,
-                    "media": _build_media_list(cond.media, project_root, doc, jpeg=jpeg)
-                    if images
-                    else [],
-                }
-            )
+        steps = pack_extractors.extract_export_steps(
+            proc, project_path=project_root, wording=wording
+        )
+        expected = pack_extractors.extract_export_expected(
+            proc, project_path=project_root, wording=wording
+        )
+        test_entry["steps"] = [
+            {"idx": s.idx, "text": s.text, "depth": s.depth, "media": media(s)} for s in steps
+        ]
+        test_entry["expected"] = [
+            {"text": c.text, "depth": c.depth, "media": media(c)} for c in expected
+        ]
 
         tests.append(test_entry)
 
     # Tests in the project's group order; ``sections`` carries the headings (see group_sections).
-    # (a test's id is its folder name, which is what the groups file names)
-    keys = [t["id"] or f"#{i}" for i, t in enumerate(tests)]
-    sections = group_sections(keys, project_root)
-    by_name = dict(zip(keys, tests, strict=True))
+    names = [name for name, _doc in procedures]
+    sections = group_sections(names, project_root)
+    by_name = dict(zip(names, tests, strict=True))
     alpha = (lambda t: t["id"].casefold()) if alphabetical_order(sidecar) else None
     tests = _fill_sections(sections, by_name, alpha)
 
@@ -602,18 +536,92 @@ def build_template_context(
     from .report_schema import build_metadata_context, load_builtin_schema
 
     context: dict[str, Any] = build_metadata_context(schema or load_builtin_schema(), sidecar)
-    context["total_equipment"] = _compute_total_equipment(procedures, project_root)
+    context["total_equipment"] = _compute_total_equipment(
+        [doc for _name, doc in procedures], project_root
+    )
     context["tests"] = tests
     context["sections"] = sections
+    context["steps_as_sentences"] = wording is not None
     return context
 
 
-def build_markdown_context(procedures: list, project_root: Path | None) -> dict:
+#: Why a test has no procedure document to export, as the user reads it.
+CODE_TEST = "Written in Python, with no written procedure"
+UNREADABLE = "The procedure file (procedure.json) cannot be read"
+
+
+def documents_to_export(
+    procedures: list,
+    project_root: Path | None,
+    accept_gaps: bool = False,
+    wording: Wording | None = None,
+) -> list[tuple[Any, str]]:
+    """``(document, "")`` of each of *procedures* (``ProcedureInfo``), their export rows read in
+    one engine call, in the sentences of *wording* (None: the tests' own lines); ``(None, why)``
+    for a test a document would not hold whole: it has no document that can be read, or not
+    every line of it can be written (``export_gap``; with *accept_gaps*, the user agreed to a
+    document without its steps: not asked)."""
+    from procedo.core import pack_extractors
+
+    found: list[tuple[Any, str]] = []
+    for proc in procedures:
+        try:
+            found.append((proc.load_procedure_data(), ""))
+        except Exception as exc:  # noqa: BLE001 — one unreadable test never stops the export
+            log.warning("Export: %s is left out: %s", proc.name, str(exc))  # no frame kept
+            found.append((None, CODE_TEST if proc.procedure_path is None else UNREADABLE))
+    pack_extractors.prime_export_rows(
+        [doc for doc, why in found if not why], project_path=project_root, wording=wording
+    )
+    for i, (doc, why) in enumerate(found):
+        gap = (
+            ""
+            if why or accept_gaps
+            else pack_extractors.export_gap(doc, project_path=project_root, wording=wording)
+        )
+        if gap:
+            log.warning("Export: %s is left out: %s", procedures[i].name, gap)
+            found[i] = (None, gap)
+    return found
+
+
+def left_out_text(left_out: list[tuple[str, str]]) -> str:
+    """The tests left out of an export, ``(name, why)`` each, for the user: a line per reason."""
+    names: dict[str, list[str]] = {}
+    for name, why in left_out:
+        names.setdefault(why, []).append(name)
+    return "\n".join(f"- {why}: {', '.join(tests)}" for why, tests in names.items())
+
+
+#: What comes before a character Markdown would take for its own, whatever is around it: one of
+#: those with a meaning anywhere in a line, and at its start (spaces aside) those of a heading
+#: or a list.
+_BEFORE_MARKDOWN = re.compile(r"(?=[\\`*_\[\]()<>&~|])|^\s*(?=[#+-])|^\s*\d+(?=\.(?:\s|$))")
+
+
+def _markdown_text(row: Any, wording: Wording | None) -> str:
+    """The text of *row* for Markdown. A sentence shows as it is, its loop variables alone
+    (``row.variables``: where each is, stars included) in italics; a line starting with ``@``
+    is shown as code, and a test's own lines (no *wording*) are written as they are. The spaces
+    before a sentence go: Markdown shows none, and takes five after a list's number for code."""
+    if wording is None or row.text.startswith("@"):
+        return row.text
+    stars = {at for start, end in row.variables for at in (start, end - 1)}
+    return _BEFORE_MARKDOWN.sub(
+        lambda before: before[0] if before.end() in stars else f"{before[0]}\\", row.text
+    ).lstrip()
+
+
+def build_markdown_context(
+    procedures: list,
+    found: list[tuple[Any, str]],
+    project_root: Path | None,
+    wording: Wording | None = None,
+) -> dict:
     """Context for a ``kind: "markdown"`` export package (Markdown summary).
 
-    Byte-identical port of the legacy report-controller closure's data flow:
-    each procedure is loaded (a failure becomes a "could not load" entry), the
-    export-row cache is primed once with the loaded docs, then every procedure
+    *found* is what :func:`documents_to_export` gave for *procedures* and *wording*: one left
+    out becomes a "could not load" entry with its ``why``, every other procedure
     contributes heading, requirement, description, equipment lines
     (:func:`format_equipment_line` — the shared seam with the Word context)
     and the full-fidelity export rows for steps / success conditions. No
@@ -623,26 +631,18 @@ def build_markdown_context(procedures: list, project_root: Path | None) -> dict:
     """
     from procedo.core import pack_extractors
 
-    procs_data = []  # (display index, procedure, data-or-None)
-    for idx, proc in enumerate(procedures, start=1):
-        try:
-            procs_data.append((idx, proc, proc.load_procedure_data()))
-        except Exception:
-            procs_data.append((idx, proc, None))
-
-    pack_extractors.prime_export_rows(
-        [d for _, _, d in procs_data if d is not None],
-        project_path=project_root,
-    )
-
     tests = []
-    for idx, proc, data in procs_data:
-        if data is None:
-            tests.append({"idx": idx, "heading": proc.name, "load_failed": True})
+    for idx, (proc, (data, why)) in enumerate(zip(procedures, found, strict=True), start=1):
+        if why:
+            tests.append({"idx": idx, "heading": proc.name, "load_failed": True, "why": why})
             continue
         meta = pack_extractors.extract_meta(data, project_path=project_root)
-        step_rows = pack_extractors.extract_export_steps(data, project_path=project_root)
-        expected_rows = pack_extractors.extract_export_expected(data, project_path=project_root)
+        step_rows = pack_extractors.extract_export_steps(
+            data, project_path=project_root, wording=wording
+        )
+        expected_rows = pack_extractors.extract_export_expected(
+            data, project_path=project_root, wording=wording
+        )
         equipment = pack_extractors.extract_equipment_requirements(data, project_path=project_root)
         # v2.0.1 has no top-level `name`; prefer the wheel-computed display name,
         # fall back to the folder name.
@@ -655,13 +655,19 @@ def build_markdown_context(procedures: list, project_root: Path | None) -> dict:
                 "requirement": meta.requirement if meta else "",
                 "description": meta.description if meta else "",
                 "equipment_lines": [format_equipment_line(item) for item in equipment],
-                "steps": [{"idx": row.idx, "text": row.text} for row in step_rows],
-                "expected": [{"text": row.text} for row in expected_rows],
+                "steps": [
+                    {"idx": row.idx, "text": _markdown_text(row, wording), "depth": row.depth}
+                    for row in step_rows
+                ],
+                "expected": [
+                    {"text": _markdown_text(row, wording), "depth": row.depth}
+                    for row in expected_rows
+                ],
             }
         )
     sections = group_sections([p.name for p in procedures], project_root)
     tests = _fill_sections(sections, {p.name: t for p, t in zip(procedures, tests, strict=True)})
-    return {"tests": tests, "sections": sections}
+    return {"tests": tests, "sections": sections, "steps_as_sentences": wording is not None}
 
 
 # ---------------------------------------------------------------------------
@@ -684,46 +690,63 @@ def render_word(
     log.info("Word document saved to %s", output_path)
 
 
-def render_markdown_text(template_path: Path, context: dict) -> str:
-    """Render the Jinja2 text template at *template_path* with *context*.
+def markdown_cell(value: Any) -> str:
+    """*value* as one cell of a Markdown pipe table (the ``cell`` filter of a Markdown template):
+    its line breaks as ``<br>``, its ``|`` escaped, so the row stays one line."""
+    return str(value).replace("|", "\\|").replace("\r\n", "\n").replace("\n", "<br>")
+
+
+def render_markdown_text(template_path: Path, context: dict, data: bytes | None = None) -> str:
+    """Render the Jinja2 text template at *template_path* with *context* (*data*: its bytes,
+    read already: the export window's preview read them).
 
     Plain-text pipeline for ``kind: "markdown"`` export packages: no
     autoescaping, the template's trailing newline kept."""
     import jinja2  # lazy, like docxtpl for the Word pipeline
 
+    raw = template_path.read_bytes() if data is None else data
+    text = io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8").read()  # as read_text gives it
     env = jinja2.Environment(keep_trailing_newline=True, autoescape=False)
-    return env.from_string(template_path.read_text(encoding="utf-8")).render(context)
+    env.filters["cell"] = markdown_cell
+    return env.from_string(text).render(context)
 
 
-def render_markdown(template_path: Path, context: dict, output_path: Path) -> None:
-    """:func:`render_markdown_text` saved to *output_path* exactly the way the
-    legacy controller wrote it (``Path.write_text`` with UTF-8 and platform
-    newline translation) so the golden-pinned bytes survive the controller swap."""
-    text = render_markdown_text(template_path, context)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+def render_markdown(
+    template_path: Path, context: dict, output_path: Path, data: bytes | None = None
+) -> None:
+    """:func:`render_markdown_text` saved to *output_path* with ``Path.write_text``
+    (UTF-8 and platform newline translation): the bytes the golden pins."""
+    text = render_markdown_text(template_path, context, data)
+    with contextlib.suppress(FileExistsError):  # no look first: the export's place looked at it
+        output_path.parent.mkdir(parents=True)
     output_path.write_text(text, encoding="utf-8")
     log.info("Markdown summary saved to %s", output_path)
 
 
 def render_report(
-    template_path: Path,
+    package: ExportPackage,
     sidecar: dict,
-    procedures: list,
+    procedures: list[tuple[str, Any]],
     project_root: Path | None,
     output_path: Path,
+    odb: BoardArchive | None = None,
+    wording: Wording | None = None,
 ) -> None:
-    """One-call report render: build the context (binding any InlineImages to
-    the template's OWN DocxTemplate) and save. The single shared entry point for
-    both the main app and the workflow editor."""
+    """One-call report render of the Word format *package* (its template, its schema): build the
+    context (binding any InlineImages to the template's OWN DocxTemplate; *procedures* and
+    *wording* as there) and save. The single shared entry point for both the main app and the
+    workflow editor."""
     from docxtpl import DocxTemplate
 
-    doc = DocxTemplate(str(template_path))
+    doc = DocxTemplate(str(package.template_path))
     context = build_template_context(
         sidecar,
         procedures,
         project_root,
         doc,
-        schema=get_template_schema(template_path),
+        schema=package.schema,
+        odb=odb,
+        wording=wording,
     )
     doc.render(context, autoescape=True)
     output_path.parent.mkdir(parents=True, exist_ok=True)

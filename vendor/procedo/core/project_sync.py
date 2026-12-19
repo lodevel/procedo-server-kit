@@ -57,7 +57,10 @@ it removes it MOVES into ``<base>/.trash/<UTC stamp>/`` rather than unlinking. T
 consequences, both deliberate: approving ``{a, b}`` cannot delete ``c`` however the
 plan changed between the question and the answer, and a delete that turns out to be
 a mistake is a file somebody moves back. Everything else a pass wanted to delete
-there comes back in ``SyncReport.pending_deletes`` and stays on the server.
+there comes back in ``SyncReport.pending_deletes`` and stays on the server. What the
+app asked for itself counts as named: the paths it removed (``project_intents``) and
+the files the working copy's bundle no longer has while that bundle is intact — the
+bundle is one unit, the local one the truth (``project_sync_bundle``).
 
 **A pull does not destroy a local file either.** The rule above was first written
 with "a delete in the working copy needs no approval, the server's copy is in
@@ -98,6 +101,7 @@ from . import (
     project_local_state,
     project_origin,
     project_sync_apply,
+    project_sync_bundle,
     project_sync_conflicts,
     project_sync_pass,
     project_sync_scan,
@@ -123,7 +127,7 @@ from .project_sync_plan import (
     plan,
 )
 from .project_sync_report import SyncReport
-from .project_sync_scan import scan_server
+from .project_sync_scan import scan_server, staying
 
 log = logging.getLogger(__name__)
 
@@ -346,7 +350,9 @@ def _budget(working_copy: Path) -> int:
     return MAX_LOCAL_PATH - len(str(working_copy)) - 1
 
 
-def scan_local(working_copy: Path, *, refused: list | None = None) -> dict[str, Stamp]:
+def scan_local(
+    working_copy: Path, *, refused: list | None = None, known: dict | None = None
+) -> dict[str, Stamp]:
     """The working copy's files, with the scan's failure typed like every other one.
 
     A scan that could not read a folder is a FAILED pass, and it reaches the caller
@@ -355,9 +361,18 @@ def scan_local(working_copy: Path, *, refused: list | None = None) -> dict[str, 
     this package wants; ``project_sync_scan.scan_local`` is the raw walk.
     """
     try:
-        return project_sync_scan.scan_local(working_copy, refused=refused)
+        return project_sync_scan.scan_local(working_copy, refused=refused, known=known)
     except OSError as exc:
         raise os_error(exc) from exc
+
+
+def planned(working_copy: Path, local: dict, server: dict, origin: Origin, refused: list) -> Plan:
+    """The plan of a pass on *origin*'s record; *refused*: what the scan of *local* left out."""
+    budget, keys = _budget(working_copy), staying(refused)
+    made = plan(local, server, origin.files, path_budget=budget, staying=keys)
+    if project_sync_scan.keys_at_risk(working_copy, local, made, refused):
+        return planned(working_copy, local, server, origin, refused)
+    return made
 
 
 def _seed(made: Plan) -> SyncReport:
@@ -415,9 +430,9 @@ def pull(
         try:
             with project_sync_pass.operation(tree, ctx):
                 refused: list = []
-                local = scan_local(working_copy, refused=refused)
+                local = scan_local(working_copy, refused=refused, known=origin.files)
                 listed = scan_server(tree, base)
-                made = plan(local, listed, origin.files, path_budget=_budget(working_copy))
+                made = planned(working_copy, local, listed, origin, refused)
                 _refuse_identity_change(made, working_copy, origin)
                 report = _seed(made)
                 report.refused.extend((r.path, f"{r.side}: {r.why}") for r in refused)
@@ -448,8 +463,7 @@ def pull(
             made,
             ctx,
             report,
-            approved_deletes
-            | project_intents.approved(working_copy, remote_deletes(made), origin.files),
+            approved_deletes | _ours(working_copy, made, origin, local, report),
             writer,
             hold=hold,
         )
@@ -518,11 +532,9 @@ def _push(
     writer = project_sync_pass.tag()
     started = time.time()  # a note the app writes from here on is not this pass's to drop
     refused: list = []
-    local = scan_local(working_copy, refused=refused)
+    local = scan_local(working_copy, refused=refused, known=origin.files)
     as_listed = {rel: row.server for rel, row in origin.files.items()}
-    made = _without_conflicts(
-        plan(local, as_listed, origin.files, path_budget=_budget(working_copy)), origin
-    )
+    made = _without_conflicts(planned(working_copy, local, as_listed, origin, refused), origin)
     _refuse_identity_change(made, working_copy, origin)
     report = _seed(made)
     report.refused.extend((r.path, f"{r.side}: {r.why}") for r in refused)
@@ -547,12 +559,28 @@ def _push(
         made,
         ctx,
         report,
-        approved_deletes
-        | project_intents.approved(working_copy, remote_deletes(made), origin.files),
+        approved_deletes | _ours(working_copy, made, origin, local, report),
         writer,
     )
     project_intents.settle(working_copy, origin.files, started=started)
     return report
+
+
+def _ours(
+    working_copy: Path, made: Plan, origin: Origin, local: dict[str, Stamp], report: SyncReport
+) -> frozenset[str]:
+    """The server-side deletes of *made* the app itself asked for, which go with no question:
+    the paths it removed (``project_intents``) and the files the working copy's bundle no longer
+    has, while that bundle is intact and on the server whole (``project_sync_bundle``)."""
+    deletes = remote_deletes(made)
+    return project_sync_bundle.approved(
+        working_copy,
+        deletes,
+        project_intents.approved(working_copy, deletes, origin.files),
+        local,
+        origin.files,
+        report.conflicts,
+    )
 
 
 def _deferred_rule(working_copy: Path) -> Any:
@@ -608,36 +636,30 @@ def status(
     try:
         origin = _origin_of(working_copy)
         _require_same_project(working_copy, origin)
-        scanned = scan_local(working_copy)
+        refused: list = []
+        scanned = scan_local(working_copy, refused=refused, known=origin.files)
         local = _carried(scanned, origin)
         if tree is None:
-            made = _without_conflicts(
-                plan(
-                    local,
-                    {rel: row.server for rel, row in origin.files.items()},
-                    origin.files,
-                    path_budget=_budget(working_copy),
-                ),
-                origin,
-            )
+            as_listed = {rel: row.server for rel, row in origin.files.items()}
+            made = planned(working_copy, local, as_listed, origin, refused)
+            made = _without_conflicts(made, origin)
         else:
             base = _base_of(tree, base)
             ctx = ctx or OpContext()
             try:
                 with project_sync_pass.operation(tree, ctx):
-                    made = plan(
-                        local,
-                        scan_server(tree, base),
-                        origin.files,
-                        path_budget=_budget(working_copy),
-                    )
+                    listed = scan_server(tree, base)
+                    made = planned(working_copy, local, listed, origin, refused)
             except OSError as exc:
                 raise os_error(exc) from exc
         _refuse_identity_change(made, working_copy, origin)
         counts = Counter(action.kind for action in made.actions)
-        asked = project_intents.explained(working_copy, remote_deletes(made))
+        deletes = remote_deletes(made)
+        asked = project_sync_bundle.explained(
+            working_copy, deletes, project_intents.explained(working_copy, deletes), scanned
+        )
         removed = _bundle_removed(scanned, origin)
-        doomed = tuple(path for path in remote_deletes(made) if path not in asked) + removed
+        doomed = tuple(path for path in deletes if path not in asked) + removed
         return SyncStatus(
             uploads=counts[UPLOAD],
             downloads=counts[DOWNLOAD],
@@ -815,7 +837,7 @@ def resolve(
         for rel in sorted(set(paths)):
             project_sync_pass.check_cancel(ctx)
             asked = origin.conflicts.get(rel)
-            why = project_sync_conflicts.answerable(rel) or (
+            why = project_sync_conflicts.answerable(rel, working_copy) or (
                 "" if asked is not None else "no pass has found it in conflict"
             )
             done = ""
@@ -884,20 +906,14 @@ def publish(
 ) -> SyncReport:
     """Put a project scaffolded locally on the server for the first time.
 
-    **A FIRST publish only.** A working copy that already has an origin record is
-    refused, whichever origin it names, because publish is the one pass that writes
-    a record from scratch — and every rule the other passes carry lives in the
-    record it was replacing. It was a way round both of them: past ``needs_pull``
-    (a failed pull, then publish, and another bench's minute-old file gone and the
-    flag cleared), and past one-working-copy-one-origin (checkout refused, publish
-    re-pointed the copy at the second server and overwrote it). Send changes with
-    ``push``, and pull first if one is owed.
+    **A FIRST publish only.** A working copy that already has an origin record is refused,
+    whichever origin it names: publish writes a record from scratch, and the rules of the other
+    passes live in the one it would replace (``needs_pull``, one working copy per origin).
 
     Refuses a server folder that already holds anything that is not this project,
-    naming both project ids: publishing into somebody else's folder would merge two
-    projects into one by last-one-wins, silently. A folder that already holds THIS
-    project is accepted, which is what makes an interrupted first publish
-    resumable — it left ``needs_pull`` set, so the next push asks for a pull.
+    naming both project ids: that would merge two projects into one, silently. A folder that
+    already holds THIS project is accepted. An interrupted first publish left ``needs_pull`` set:
+    a pull finishes it. A ``config/config.json`` that may not be sent records nothing.
     """
     working_copy = Path(working_copy)
     _require_project_folder(working_copy)
@@ -911,14 +927,9 @@ def publish(
             raise EvidenceError(
                 "denied",
                 f"{working_copy} has already been published to {held.identity} "
-                f"{held.base}. Use push to send changes — and pull first if one is "
-                "owed; publish is for a project that has never been on a server.",
+                f"{held.base}. Use push to send changes — and pull first if one is owed; "
+                "publish is for a project that has never been on a server.",
             )
-        try:
-            with project_sync_pass.operation(tree, ctx):
-                _refuse_foreign(tree, base, project_id)
-        except OSError as exc:
-            raise os_error(exc) from exc
         origin = Origin(
             backend=backend,
             identity=str(tree.identity),
@@ -927,22 +938,50 @@ def publish(
             project_id=project_id,
             needs_pull=True,
         )
-        project_origin.save(origin, working_copy)
-        log.info("Publishing %s to %s at %s", project_id, tree.identity, base)
-        # A first publish has nothing on the server to delete: the folder was proved
-        # empty (or this project's) a moment ago, so no approval can be needed.
+        try:
+            with project_sync_pass.operation(tree, ctx):
+                _refuse_foreign(tree, base, project_id, backend)
+                config = project_origin.CONFIG_FILE  # first: without it there is no project
+                path = working_copy / config
+                project_sync_scan.outgoing(config, path.read_bytes())  # refused: nothing recorded
+                project_origin.save(origin, working_copy)  # a cut from here: a pull finishes it
+                log.info("Publishing %s to %s at %s", project_id, tree.identity, base)
+                sent, _met = project_sync_transfer.upload(
+                    tree, base, working_copy, origin, config, project_sync_pass.tag(), None
+                )
+        except OSError as exc:
+            raise os_error(exc) from exc
         report = _push(working_copy, origin, tree, base, ctx)
+        if sent == project_sync_transfer.SENT:
+            report.uploaded.insert(0, config)
         origin.needs_pull = False
         project_origin.save(origin, working_copy)
         return report
 
 
-def _refuse_foreign(tree: TreeIO, base: PurePath, project_id: str) -> None:
+def check_new_base(tree: TreeIO, base: PurePath, backend: str) -> None:
+    """Refuse a project folder *base*, not on the server yet, that a publish cannot make: only
+    inside the base folder of the server (Settings' for FTPS and SFTP), which must be there."""
+    if not base.is_relative_to(tree.root):  # one already there, empty, is taken anywhere
+        raise EvidenceError(
+            "invalid",
+            f"The folder {base} is not on the server, and Procedo makes a project's folder only "
+            f"inside the server's base folder {tree.root}. Create {base} on the server first, or "
+            f"choose a parent folder inside {tree.root}, then try again.",
+        )
+    if tree.list_names(tree.root) is None:  # a mistyped base path is reported, never grown
+        why = f"The folder {tree.root} is not there. Create it, or choose another folder"
+        if backend in (project_transport.FTPS, project_transport.SFTP):
+            why = f"The base folder {tree.root} is not on the server. Create it there, or correct "
+            why += "Base path on the server in File › Settings… › Server"
+        raise EvidenceError("not_found", f"{why}, then try again.")
+
+
+def _refuse_foreign(tree: TreeIO, base: PurePath, project_id: str, backend: str) -> None:
     """Let a publish into *base* go ahead, or say whose folder it is."""
     names = tree.list_names(base)
     if names is None:
-        if base == tree.root:  # a mistyped base path is reported, never grown
-            raise EvidenceError("not_found", f"the base path does not exist on the server: {base}")
+        check_new_base(tree, base, backend)
         make_dirs(tree, tree.root, base)
         return
     if not [name for name in names if not name.endswith(".part")]:

@@ -73,6 +73,8 @@
       "additionalProperties": false,
       "properties": {
         "lets": {
+          "title": "Named values",
+          "description": "Each @LET: a name and the value it stands for",
           "type": "object",
           "_comment": "Map of @LET-bound name -> value (number, string, boolean, or expression text).",
           "additionalProperties": true
@@ -178,7 +180,7 @@
       }
     },
     "Equipment": {
-      "_comment": "Equipment entries carry CAPABILITY/REQUIREMENT fields (a pack's per-channel ratings, a subtype) — never BENCH-IDENTIFICATION fields (visa, port, baud, timeout, remote, manual_override), which live as module constants in the generated test.py. The base declares only its own `dmm`; each pack's equipment entries join this oneOf from its schema fragment's `equipment_oneOf_refs`.",
+      "_comment": "Equipment entries carry CAPABILITY/REQUIREMENT fields (a pack's per-channel ratings, a subtype) — never BENCH-IDENTIFICATION fields (visa, port, baud, timeout, remote), which live as module constants in the generated test.py. The base declares only its own `dmm`; each pack's equipment entries join this oneOf from its schema fragment's `equipment_oneOf_refs`.",
       "oneOf": [
         {
           "$ref": "#/$defs/Eq_DMM_Equipment"
@@ -231,6 +233,8 @@
       ]
     },
     "Block_for": {
+      "title": "Repeat for each",
+      "description": "Runs its boxes once per value (@FOR)",
       "_comment": "Preserve-by-default `@FOR vars IN <iter> ... @ENDFOR` loop block. `vars` is an array of one or more loop-variable names (e.g., `[\"i\"]` for range, `[\"i\", \"row\"]` for table iteration). Body items can be Steps (when the loop sits inside `## Steps`) or Criteria (when inside `## Expected`).",
       "type": "object",
       "additionalProperties": false,
@@ -249,6 +253,8 @@
           "minimum": 1
         },
         "vars": {
+          "title": "Variable",
+          "description": "The name each value takes; a table takes two: index and row",
           "type": "array",
           "minItems": 1,
           "items": {
@@ -257,9 +263,13 @@
           }
         },
         "iter": {
+          "title": "Values",
+          "description": "What to go through: a count, a sweep, a list or a table",
           "$ref": "#/$defs/Block_for_iter"
         },
         "body": {
+          "title": "Boxes",
+          "description": "What runs each time",
           "type": "array",
           "items": {
             "oneOf": [
@@ -281,13 +291,16 @@
       }
     },
     "Block_for_iter": {
-      "_comment": "Discriminated by `kind`: `range` for integer `A..B`; `range_float` for floating-point `A..B STEP S`; `list` for `[v1, v2, ...]`; `table` for iterating rows of a `@TABLE` declared via Block_table; `name` for bare `@LET`-bound integer or table reference (disambiguated at codegen).",
+      "_comment": "Discriminated by `kind`: `range` for parse-time integer `A..B`; `runtime_range` for integer bounds read at run time; `range_float` for floating-point `A..B STEP S`; `list` for `[v1, v2, ...]`; `table` for iterating rows of a `@TABLE` declared via Block_table; `name` for bare `@LET`-bound integer or table reference (disambiguated at codegen).",
       "oneOf": [
         {
           "$ref": "#/$defs/Block_for_iter_range"
         },
         {
           "$ref": "#/$defs/Block_for_iter_range_float"
+        },
+        {
+          "$ref": "#/$defs/Block_for_iter_runtime_range"
         },
         {
           "$ref": "#/$defs/Block_for_iter_list"
@@ -300,7 +313,37 @@
         }
       ]
     },
+    "Block_for_iter_runtime_range": {
+      "title": "Range from readings",
+      "description": "An inclusive integer range evaluated when the loop is reached.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "start",
+        "stop"
+      ],
+      "properties": {
+        "kind": {
+          "const": "runtime_range"
+        },
+        "start": {
+          "title": "From",
+          "description": "The first number",
+          "type": "string",
+          "minLength": 1
+        },
+        "stop": {
+          "title": "To",
+          "description": "The last number",
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
     "Block_for_iter_table": {
+      "title": "Table rows",
+      "description": "Each row of a table",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -312,6 +355,8 @@
           "const": "table"
         },
         "table": {
+          "title": "Table",
+          "description": "The @TABLE to go through",
           "type": "string",
           "pattern": "^[a-zA-Z_][a-zA-Z0-9_]*$"
         }
@@ -323,6 +368,8 @@
       "pattern": "^([A-Za-z_][A-Za-z0-9_]*|\\$\\{[^{}]*\\})$"
     },
     "Block_for_iter_range": {
+      "title": "Count",
+      "description": "Whole numbers from one to another",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -335,6 +382,8 @@
           "const": "range"
         },
         "start": {
+          "title": "From",
+          "description": "The first number",
           "anyOf": [
             {
               "type": "number"
@@ -345,6 +394,8 @@
           ]
         },
         "stop": {
+          "title": "To",
+          "description": "The last number",
           "anyOf": [
             {
               "type": "number"
@@ -355,12 +406,16 @@
           ]
         },
         "step": {
+          "title": "Step",
+          "description": "The increment",
           "type": "number",
           "default": 1
         }
       }
     },
     "Block_for_iter_list": {
+      "title": "List",
+      "description": "Each value of a list, in order",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -372,6 +427,8 @@
           "const": "list"
         },
         "values": {
+          "title": "Values",
+          "description": "The values, in order",
           "type": "array",
           "minItems": 1,
           "items": {
@@ -388,6 +445,8 @@
       }
     },
     "Block_if": {
+      "title": "If",
+      "description": "Runs the first branch whose condition holds (@IF, @ELIF, @ELSE)",
       "_comment": "Preserve-by-default `@IF cond ... [@ELIF cond ...]* [@ELSE ...] @ENDIF` conditional block. The unified `branches` array holds each branch in source order; each entry has a `body` and (for non-else branches) a `condition`. Body items can be Steps or Criteria depending on whether the block sits in `## Steps` or `## Expected`.",
       "type": "object",
       "additionalProperties": false,
@@ -404,9 +463,13 @@
           "minimum": 1
         },
         "branches": {
+          "title": "Branches",
+          "description": "If, then each Else if, then Else",
           "type": "array",
           "minItems": 1,
           "items": {
+            "title": "Branch",
+            "description": "One condition and what runs when it holds",
             "type": "object",
             "additionalProperties": false,
             "required": [
@@ -414,6 +477,8 @@
             ],
             "properties": {
               "condition": {
+                "title": "Condition",
+                "description": "When this branch runs; none for Else",
                 "oneOf": [
                   {
                     "$ref": "#/$defs/Condition"
@@ -429,6 +494,8 @@
                 "_comment": "String/struct for @IF/@ELIF; null for @ELSE."
               },
               "body": {
+                "title": "Boxes",
+                "description": "What runs in this branch",
                 "type": "array",
                 "items": {
                   "oneOf": [
@@ -453,6 +520,8 @@
       }
     },
     "Block_alloc": {
+      "title": "Reserve readings",
+      "description": "Numbers a block of readings for a loop (@ALLOC)",
       "_comment": "Macro node: `@ALLOC name START=<expr> COUNT=<expr>` — declares a contiguous ref-block. Emitted by parser as a top-level step before any consuming `@FOR`. `count_expr`, and a `start` other than digits, are preserved as raw expression text.",
       "type": "object",
       "additionalProperties": false,
@@ -471,10 +540,14 @@
           "minimum": 1
         },
         "name": {
+          "title": "Name",
+          "description": "The block's name",
           "type": "string",
           "pattern": "^[a-zA-Z_][a-zA-Z0-9_]*$"
         },
         "start": {
+          "title": "First reading",
+          "description": "The number of its first reading",
           "anyOf": [
             {
               "type": "integer",
@@ -487,12 +560,16 @@
           ]
         },
         "count_expr": {
+          "title": "Count",
+          "description": "How many readings it holds",
           "type": "string",
           "minLength": 1
         }
       }
     },
     "Block_table": {
+      "title": "Table",
+      "description": "Named rows a loop goes through (@TABLE)",
       "_comment": "Macro node: `@TABLE name ... @ENDTABLE` declaring named rows used by `@FOR i, row IN <table>` and resource lookups (`${row.<key>}`). Each row is an object whose keys are arbitrary lowercase identifiers; values are scalars (string|number|boolean) carried verbatim.",
       "type": "object",
       "additionalProperties": false,
@@ -510,10 +587,14 @@
           "minimum": 1
         },
         "name": {
+          "title": "Name",
+          "description": "The table's name",
           "type": "string",
           "pattern": "^[a-zA-Z_][a-zA-Z0-9_]*$"
         },
         "rows": {
+          "title": "Rows",
+          "description": "One row per @ROW line: column=value",
           "type": "array",
           "minItems": 1,
           "items": {
@@ -536,6 +617,8 @@
       }
     },
     "Op_abort": {
+      "title": "Stop the test",
+      "description": "Ends the steps here, then the limits are checked (@ABORT)",
       "_comment": "Aborts the procedure at runtime, jumping to ## Expected evaluation and cleanup. Emitted by `@ABORT`.",
       "type": "object",
       "additionalProperties": false,
@@ -744,6 +827,8 @@
       }
     },
     "Op_break": {
+      "title": "Leave the loop",
+      "description": "Stops the loop it sits in (@BREAK)",
       "_comment": "`@BREAK` directive inside a Block_for/Block_do body. The validator rejects break ops outside any enclosing loop. Codegen emits Python `break` at the appropriate indent level.",
       "type": "object",
       "additionalProperties": false,
@@ -763,15 +848,12 @@
         },
         "rationale": {
           "$ref": "#/$defs/RationaleString"
-        },
-        "template_version": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 1
         }
       }
     },
     "Block_do": {
+      "title": "Repeat while",
+      "description": "Runs its boxes, then again while the condition holds (@DO ... @WHILE)",
       "_comment": "Phase 9.7 (2026-05-05): `@DO <var> ... body ... @WHILE <condition> @ENDDO` run-then-check loop. Body always runs at least once. Condition is the continuation predicate (loop continues when true). The author is responsible for ensuring the predicate eventually becomes false.",
       "type": "object",
       "additionalProperties": false,
@@ -786,14 +868,20 @@
           "const": "block_do"
         },
         "var": {
+          "title": "Turn",
+          "description": "The name counting the turns from 0",
           "type": "string",
           "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
         },
         "condition": {
+          "title": "Repeat while",
+          "description": "Checked after each turn: the boxes run again while it holds",
           "type": "string",
           "minLength": 1
         },
         "body": {
+          "title": "Boxes",
+          "description": "What runs each turn, at least once",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Step"
@@ -808,15 +896,12 @@
         },
         "rationale": {
           "$ref": "#/$defs/RationaleString"
-        },
-        "template_version": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 1
         }
       }
     },
     "Op_bind": {
+      "title": "Calculate",
+      "description": "A reading computed from others: {3} = {1} - {2}",
       "_comment": "`{<ref>} = <expr> [<unit>].` bind step. `expr` is a BindExpr: an expression as an Expected line writes one, `${name}` too (a `name` node); `unit` is its value's (test.py stores the value scaled to SI). The LHS slot id may be a literal integer or, inside a loop body, an arithmetic-expression slot id (e.g. `{base+i*3+4}` -> string `'base+i*3+4'`).",
       "type": "object",
       "additionalProperties": false,
@@ -834,12 +919,18 @@
           "minimum": 1
         },
         "ref": {
+          "title": "Result",
+          "description": "The reading the result is kept as",
           "$ref": "#/$defs/CriterionRef"
         },
         "expr": {
+          "title": "Calculation",
+          "description": "Readings, numbers and names with + - * / and parentheses",
           "$ref": "#/$defs/BindExpr"
         },
         "unit": {
+          "title": "Unit",
+          "description": "The result's unit (optional)",
           "$ref": "#/$defs/Unit"
         },
         "source": {
@@ -847,11 +938,6 @@
         },
         "rationale": {
           "$ref": "#/$defs/RationaleString"
-        },
-        "template_version": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 1
         }
       }
     },
@@ -905,11 +991,6 @@
         },
         "rationale": {
           "$ref": "#/$defs/RationaleString"
-        },
-        "template_version": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 1
         }
       }
     },
@@ -1012,8 +1093,11 @@
       ]
     },
     "Op_connect": {
+      "title": "Connect",
+      "description": "Wire an instrument to a test point",
       "type": "object",
       "additionalProperties": false,
+      "x-forms": ["Connect {text}"],
       "required": [
         "n",
         "op",
@@ -1034,12 +1118,9 @@
         "rationale": {
           "$ref": "#/$defs/RationaleString"
         },
-        "template_version": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 1
-        },
         "text": {
+          "title": "Wiring",
+          "description": "What to connect, as the operator reads it",
           "type": "string",
           "minLength": 1,
           "maxLength": 500
@@ -1053,8 +1134,11 @@
       }
     },
     "Op_disconnect": {
+      "title": "Disconnect",
+      "description": "Remove that wiring",
       "type": "object",
       "additionalProperties": false,
+      "x-forms": ["Disconnect {text}"],
       "required": [
         "n",
         "op",
@@ -1075,12 +1159,9 @@
         "rationale": {
           "$ref": "#/$defs/RationaleString"
         },
-        "template_version": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 1
-        },
         "text": {
+          "title": "Wiring",
+          "description": "What to disconnect, as the operator reads it",
           "type": "string",
           "minLength": 1,
           "maxLength": 500
@@ -1094,8 +1175,11 @@
       }
     },
     "Op_move": {
+      "title": "Move",
+      "description": "Move a probe or a lead",
       "type": "object",
       "additionalProperties": false,
+      "x-forms": ["Move {text}"],
       "required": [
         "n",
         "op",
@@ -1116,12 +1200,9 @@
         "rationale": {
           "$ref": "#/$defs/RationaleString"
         },
-        "template_version": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 1
-        },
         "text": {
+          "title": "What to move",
+          "description": "What moves and where, as the operator reads it",
           "type": "string",
           "minLength": 1,
           "maxLength": 500
@@ -1135,9 +1216,12 @@
       }
     },
     "Op_timestamp": {
+      "title": "Note the time",
+      "description": "Keep the clock's seconds as a reading",
       "_comment": "`Timestamp as {<ref>}.` step. Captures float seconds since procedure start, binds to a measurement ref. No equipment side effects. `ref` accepts an integer slot id or, inside a loop body, an arithmetic-expression slot id (e.g. `{base+i}` -> string).",
       "type": "object",
       "additionalProperties": false,
+      "x-forms": ["Timestamp as {ref}"],
       "required": [
         "n",
         "op",
@@ -1158,19 +1242,19 @@
         "rationale": {
           "$ref": "#/$defs/RationaleString"
         },
-        "template_version": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 1
-        },
         "ref": {
+          "title": "Reading",
+          "description": "The reading the seconds since the start are kept as",
           "$ref": "#/$defs/CriterionRef"
         }
       }
     },
     "Op_wait": {
+      "title": "Wait",
+      "description": "Pause for a time",
       "type": "object",
       "additionalProperties": false,
+      "x-forms": ["Wait {duration} {duration_unit}"],
       "required": [
         "n",
         "op",
@@ -1192,15 +1276,14 @@
         "rationale": {
           "$ref": "#/$defs/RationaleString"
         },
-        "template_version": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 1
-        },
         "duration": {
+          "title": "Time",
+          "description": "How long to wait",
           "$ref": "#/$defs/NumberOrLoopVarRef"
         },
         "duration_unit": {
+          "title": "Unit",
+          "description": "The unit of the time",
           "$ref": "#/$defs/TimeUnit"
         },
         "media": {
@@ -1212,6 +1295,8 @@
       }
     },
     "Op_note": {
+      "title": "Note",
+      "description": "A comment line for the reader; it runs nothing",
       "_comment": "Note step per Procedure_JSON_Schema_v2 §note: `{op: 'note', text: '<text>'}`. No `n` field — notes are preserved in source order between numbered steps but carry no step number themselves. No `source` either; notes are operator-authored prose by definition.",
       "type": "object",
       "additionalProperties": false,
@@ -1224,6 +1309,8 @@
           "const": "note"
         },
         "text": {
+          "title": "Text",
+          "description": "The comment, on one line",
           "type": "string",
           "minLength": 1,
           "maxLength": 1000
@@ -1237,9 +1324,12 @@
       }
     },
     "Op_operator_prompt": {
+      "title": "Ask the operator",
+      "description": "Shows a message and waits for OK",
       "_comment": "Universal manual-fallback operator step per Canonical_Text_Procedure_v2 §Operator: `Operator: <free-text>.` — runtime blocks until the operator confirms. Optional `ref`: when the prose ends with `as {N}`, that {N} binds the operator's typed value (free-text equivalent of `Operator: read ... as {N}`). The `text` field carries the body verbatim (with any trailing `as {N}` stripped when ref is set).",
       "type": "object",
       "additionalProperties": false,
+      "x-forms": ["Operator: {text}[ as {ref}]"],
       "required": [
         "n",
         "op",
@@ -1260,17 +1350,16 @@
         "rationale": {
           "$ref": "#/$defs/RationaleString"
         },
-        "template_version": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 1
-        },
         "text": {
+          "title": "Message",
+          "description": "What the operator reads before pressing OK",
           "type": "string",
           "minLength": 1,
           "maxLength": 1000
         },
         "ref": {
+          "title": "Reading",
+          "description": "Keeps what the operator types as this reading (optional)",
           "$ref": "#/$defs/CriterionRef"
         },
         "media": {
@@ -1285,8 +1374,11 @@
       }
     },
     "Op_operator_read_measurement": {
+      "title": "Operator reads a value",
+      "description": "The operator types a number off an instrument",
       "type": "object",
       "additionalProperties": false,
+      "x-forms": ["Operator: read {quantity} on {location}[ with {device}] as {ref}"],
       "required": [
         "n",
         "op",
@@ -1309,24 +1401,27 @@
         "rationale": {
           "$ref": "#/$defs/RationaleString"
         },
-        "template_version": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 1
-        },
         "device": {
+          "title": "Instrument",
+          "description": "The instrument the operator reads (optional)",
           "type": "string",
           "pattern": "^(?=.*[0-9_])[A-Z][A-Z0-9_]{0,31}$"
         },
         "ref": {
+          "title": "Reading",
+          "description": "The reading the value is kept as",
           "$ref": "#/$defs/CriterionRef"
         },
         "location": {
+          "title": "Test point",
+          "description": "Where the operator measures",
           "type": "string",
           "minLength": 1,
           "maxLength": 200
         },
         "quantity": {
+          "title": "Quantity",
+          "description": "What is measured, e.g. DC voltage",
           "type": "string",
           "minLength": 1,
           "maxLength": 100
@@ -1343,8 +1438,11 @@
       }
     },
     "Op_operator_read_diff": {
+      "title": "Operator reads a difference",
+      "description": "Two points, the operator types the difference",
       "type": "object",
       "additionalProperties": false,
+      "x-forms": ["Operator: read {quantity} between {location_a} and {location_b} with {device} as {ref}"],
       "required": [
         "n",
         "op",
@@ -1369,29 +1467,34 @@
         "rationale": {
           "$ref": "#/$defs/RationaleString"
         },
-        "template_version": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 1
-        },
         "device": {
+          "title": "Instrument",
+          "description": "The instrument the operator reads",
           "type": "string",
           "pattern": "^(?=.*[0-9_])[A-Z][A-Z0-9_]{0,31}$"
         },
         "ref": {
+          "title": "Reading",
+          "description": "The reading the value is kept as",
           "$ref": "#/$defs/CriterionRef"
         },
         "location_a": {
+          "title": "First point",
+          "description": "Where the first lead goes",
           "type": "string",
           "minLength": 1,
           "maxLength": 200
         },
         "location_b": {
+          "title": "Second point",
+          "description": "Where the second lead goes",
           "type": "string",
           "minLength": 1,
           "maxLength": 200
         },
         "quantity": {
+          "title": "Quantity",
+          "description": "What is measured between the two points",
           "type": "string",
           "enum": [
             "DC voltage",
@@ -1413,8 +1516,11 @@
       }
     },
     "Op_operator_judgment": {
+      "title": "Operator judges",
+      "description": "Yes / No against a target, with an observation",
       "type": "object",
       "additionalProperties": false,
+      "x-forms": ["Operator: judge {description} (target = \"{target}\") as {ref}"],
       "required": [
         "n",
         "op",
@@ -1437,20 +1543,21 @@
         "rationale": {
           "$ref": "#/$defs/RationaleString"
         },
-        "template_version": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 1
-        },
         "ref": {
+          "title": "Reading",
+          "description": "Keeps the operator's verdict and remark as this reading",
           "$ref": "#/$defs/CriterionRef"
         },
         "target": {
+          "title": "Target",
+          "description": "What a pass looks like",
           "type": "string",
           "minLength": 1,
           "maxLength": 200
         },
         "description": {
+          "title": "What to check",
+          "description": "What the operator looks at",
           "type": "string",
           "minLength": 1,
           "maxLength": 500
@@ -1467,7 +1574,7 @@
       }
     },
     "Criterion": {
-      "_comment": "Criterion grammar per Canonical_Text_Procedure_v2 §Expected. Discriminator field is `kind`. The parser emits structured criterion objects with kind-specific value/unit pairs (e.g., `limit_value`+`limit_unit` for lt/gt/lte/gte; `nominal_value`+`unit`+`tol_value`+`tol_unit` for tolerance_abs; `nominal_value`+`unit`+`tol_pct` for tolerance_pct). `ref` is an integer ref id at top-level expected, or a free-string arithmetic expression when inside a `block_for.body` (e.g. `'en_base + per_pin*i + 0'`).",
+      "_comment": "Criterion grammar per Canonical_Text_Procedure_v2 §Expected. Discriminator field is `kind`. The parser emits structured criterion objects with kind-specific value/unit pairs (e.g., `limit_value`+`limit_unit` for lt/gt/lte/gte; `nominal_value`+`unit`+`tol_value`+`tol_unit` for tolerance_abs; `nominal_value`+`unit`+`tol_pct` for tolerance_pct). `ref` is an integer ref id at top-level expected, or a free-string arithmetic expression when inside a `block_for.body` (e.g. `'en_base + per_pin*i + 0'`). The union's order is the Add list's of Studio's Boxes (each check's group read from its form).",
       "type": "object",
       "required": [
         "kind"
@@ -1475,9 +1582,6 @@
       "oneOf": [
         {
           "$ref": "#/$defs/Crit_lt"
-        },
-        {
-          "$ref": "#/$defs/Crit_template"
         },
         {
           "$ref": "#/$defs/Crit_lte"
@@ -1492,6 +1596,9 @@
           "$ref": "#/$defs/Crit_eq"
         },
         {
+          "$ref": "#/$defs/Crit_one_of"
+        },
+        {
           "$ref": "#/$defs/Crit_range"
         },
         {
@@ -1501,55 +1608,25 @@
           "$ref": "#/$defs/Crit_percent_tolerance"
         },
         {
-          "$ref": "#/$defs/Crit_eq_text"
-        },
-        {
-          "$ref": "#/$defs/Crit_regex_match"
-        },
-        {
-          "$ref": "#/$defs/Crit_contains"
-        },
-        {
-          "$ref": "#/$defs/Crit_one_of"
-        },
-        {
-          "$ref": "#/$defs/Crit_one_of_text"
-        },
-        {
-          "$ref": "#/$defs/Crit_operator_decision"
+          "$ref": "#/$defs/Crit_eq_digital"
         },
         {
           "$ref": "#/$defs/Crit_diff"
         },
         {
-          "$ref": "#/$defs/Crit_range_abs_each"
-        },
-        {
-          "$ref": "#/$defs/Crit_lt_each"
-        },
-        {
-          "$ref": "#/$defs/Crit_lte_each"
-        },
-        {
-          "$ref": "#/$defs/Crit_gt_each"
-        },
-        {
-          "$ref": "#/$defs/Crit_gte_each"
+          "$ref": "#/$defs/Crit_aggregate"
         },
         {
           "$ref": "#/$defs/Crit_monotonic"
         },
         {
-          "$ref": "#/$defs/Crit_aggregate"
+          "$ref": "#/$defs/Crit_eq_text"
         },
         {
-          "$ref": "#/$defs/Crit_eq_digital"
+          "$ref": "#/$defs/Crit_one_of_text"
         },
         {
-          "$ref": "#/$defs/Crit_expr"
-        },
-        {
-          "$ref": "#/$defs/Crit_expr_in"
+          "$ref": "#/$defs/Crit_contains"
         },
         {
           "$ref": "#/$defs/Crit_contains_any"
@@ -1558,163 +1635,210 @@
           "$ref": "#/$defs/Crit_contains_all"
         },
         {
+          "$ref": "#/$defs/Crit_regex_match"
+        },
+        {
+          "$ref": "#/$defs/Crit_operator_decision"
+        },
+        {
+          "$ref": "#/$defs/Crit_expr"
+        },
+        {
+          "$ref": "#/$defs/Crit_expr_in"
+        },
+        {
           "$ref": "#/$defs/Crit_logic"
+        },
+        {
+          "$ref": "#/$defs/Crit_template"
         }
       ]
     },
     "Crit_lt": {
+      "title": "Less than",
+      "description": "The reading is below the limit",
+      "x-forms": [
+        "{ref} < {limit_value}[ {limit_unit}]"
+      ],
       "type": "object",
       "additionalProperties": false,
       "required": [
         "kind",
         "ref",
-        "limit_value"
+        "limit_value",
+        "limit_unit"
       ],
       "properties": {
         "kind": {
           "const": "lt"
         },
         "ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Reading",
+          "description": "The reading this limit checks",
+          "$ref": "#/$defs/ExpectedRef"
         },
         "limit_value": {
+          "title": "Limit",
+          "description": "The value the reading is compared with",
           "type": "number"
         },
         "limit_literal": {
           "$ref": "#/$defs/HexLiteral"
         },
         "limit_unit": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "title": "Unit",
+          "description": "The unit of the values (optional)",
+          "$ref": "#/$defs/ExpectedUnit"
         }
       }
     },
     "Crit_lte": {
+      "title": "At most",
+      "description": "The reading is the limit or below",
+      "x-forms": [
+        "{ref} <= {limit_value}[ {limit_unit}]"
+      ],
       "type": "object",
       "additionalProperties": false,
       "required": [
         "kind",
         "ref",
-        "limit_value"
+        "limit_value",
+        "limit_unit"
       ],
       "properties": {
         "kind": {
           "const": "lte"
         },
         "ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Reading",
+          "description": "The reading this limit checks",
+          "$ref": "#/$defs/ExpectedRef"
         },
         "limit_value": {
+          "title": "Limit",
+          "description": "The value the reading is compared with",
           "type": "number"
         },
         "limit_literal": {
           "$ref": "#/$defs/HexLiteral"
         },
         "limit_unit": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "title": "Unit",
+          "description": "The unit of the values (optional)",
+          "$ref": "#/$defs/ExpectedUnit"
         }
       }
     },
     "Crit_gt": {
+      "title": "More than",
+      "description": "The reading is above the limit",
+      "x-forms": [
+        "{ref} > {limit_value}[ {limit_unit}]"
+      ],
       "type": "object",
       "additionalProperties": false,
       "required": [
         "kind",
         "ref",
-        "limit_value"
+        "limit_value",
+        "limit_unit"
       ],
       "properties": {
         "kind": {
           "const": "gt"
         },
         "ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Reading",
+          "description": "The reading this limit checks",
+          "$ref": "#/$defs/ExpectedRef"
         },
         "limit_value": {
+          "title": "Limit",
+          "description": "The value the reading is compared with",
           "type": "number"
         },
         "limit_literal": {
           "$ref": "#/$defs/HexLiteral"
         },
         "limit_unit": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "title": "Unit",
+          "description": "The unit of the values (optional)",
+          "$ref": "#/$defs/ExpectedUnit"
         }
       }
     },
     "Crit_gte": {
+      "title": "At least",
+      "description": "The reading is the limit or above",
+      "x-forms": [
+        "{ref} >= {limit_value}[ {limit_unit}]"
+      ],
       "type": "object",
       "additionalProperties": false,
       "required": [
         "kind",
         "ref",
-        "limit_value"
+        "limit_value",
+        "limit_unit"
       ],
       "properties": {
         "kind": {
           "const": "gte"
         },
         "ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Reading",
+          "description": "The reading this limit checks",
+          "$ref": "#/$defs/ExpectedRef"
         },
         "limit_value": {
+          "title": "Limit",
+          "description": "The value the reading is compared with",
           "type": "number"
         },
         "limit_literal": {
           "$ref": "#/$defs/HexLiteral"
         },
         "limit_unit": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "title": "Unit",
+          "description": "The unit of the values (optional)",
+          "$ref": "#/$defs/ExpectedUnit"
         }
       }
     },
     "Crit_eq": {
+      "title": "Equal",
+      "description": "The reading equals the value",
       "_comment": "Equality criterion: `<target_value> [<unit>]` (e.g., `== 0`, `== 5.0 V`); `TRUE` / `FALSE` is `true` / `false`. `target_unit` is null for unitless integer comparisons (digital reads etc.) and a unit string when comparing physical quantities.",
+      "x-forms": [
+        "{ref} = {target_value:number}[ {target_unit}]"
+      ],
+      "x-words": {
+        "target_value": {
+          "TRUE": true,
+          "FALSE": false
+        }
+      },
       "type": "object",
       "additionalProperties": false,
       "required": [
         "kind",
         "ref",
-        "target_value"
+        "target_value",
+        "target_unit"
       ],
       "properties": {
         "kind": {
           "const": "eq"
         },
         "ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Reading",
+          "description": "The reading this limit checks",
+          "$ref": "#/$defs/ExpectedRef"
         },
         "target_value": {
+          "title": "Value",
+          "description": "The value it must equal; TRUE / FALSE for a truth",
           "type": [
             "number",
             "boolean"
@@ -1724,19 +1848,15 @@
           "$ref": "#/$defs/HexLiteral"
         },
         "target_unit": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "title": "Unit",
+          "description": "The unit of the values (optional)",
+          "$ref": "#/$defs/ExpectedUnit"
         }
       }
     },
     "Crit_range": {
+      "title": "Range (between two values)",
+      "description": "The reading lies between From and To",
       "_comment": "Range criterion `{N} in [lo_value, hi_value] [<unit>]`. A bound left out, `]lo, hi[`, is `lo_open` / `hi_open`; `not in` is `negated`; each present only when true. lo_value <= hi_value is enforced by the validator's semantic pass (EXP_RANGE_INVERTED), not by JSON Schema.",
       "type": "object",
       "additionalProperties": false,
@@ -1747,48 +1867,65 @@
         "hi_value",
         "unit"
       ],
+      "x-forms": [
+        "{ref} in {bounds}[ {unit}]",
+        {
+          "text": "{ref} not in {bounds}[ {unit}]",
+          "set": {
+            "negated": true
+          }
+        }
+      ],
       "properties": {
         "kind": {
           "const": "range"
         },
         "ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Reading",
+          "description": "The reading this limit checks",
+          "$ref": "#/$defs/ExpectedRef"
         },
         "lo_value": {
+          "title": "From",
+          "description": "The low end of the range",
           "type": "number"
         },
         "lo_literal": {
           "$ref": "#/$defs/HexLiteral"
         },
         "hi_value": {
+          "title": "To",
+          "description": "The high end of the range",
           "type": "number"
         },
         "hi_literal": {
           "$ref": "#/$defs/HexLiteral"
         },
         "lo_open": {
+          "title": "From excluded",
+          "description": "The reading must be above From, never equal to it",
           "const": true
         },
         "hi_open": {
+          "title": "To excluded",
+          "description": "The reading must be below To, never equal to it",
           "const": true
         },
         "negated": {
+          "title": "Outside",
+          "description": "The reading must be outside the range instead",
           "const": true
         },
         "unit": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "title": "Unit",
+          "description": "The unit of the values (optional)",
+          "$ref": "#/$defs/ExpectedUnit"
         }
       }
     },
     "Crit_tolerance": {
+      "title": "Tolerance (±)",
+      "description": "The reading is the nominal value, give or take a margin",
       "_comment": "Absolute-tolerance criterion: `<nominal> [<unit>] +/- <tol> [<tol_unit>]` (e.g., `28.0 V +/- 1.0 V`, `0x10 +/- 2`); the nominal and the tolerance both carry a unit or neither does (both `null`). Parser emits as `tolerance_abs`.",
       "type": "object",
       "additionalProperties": false,
@@ -1800,41 +1937,38 @@
         "tol_value",
         "tol_unit"
       ],
+      "x-forms": [
+        "{ref} = {nominal_value}[ {unit}] +/- {tol_value}[ {tol_unit}]"
+      ],
       "properties": {
         "kind": {
           "const": "tolerance_abs"
         },
         "ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Reading",
+          "description": "The reading this limit checks",
+          "$ref": "#/$defs/ExpectedRef"
         },
         "nominal_value": {
+          "title": "Nominal",
+          "description": "The value aimed at",
           "type": "number"
         },
         "unit": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "title": "Unit",
+          "description": "The nominal's unit",
+          "$ref": "#/$defs/ExpectedUnit"
         },
         "tol_value": {
+          "title": "Margin",
+          "description": "How far from the nominal is allowed",
           "type": "number",
           "minimum": 0
         },
         "tol_unit": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "title": "Margin unit",
+          "description": "The margin's unit",
+          "$ref": "#/$defs/ExpectedUnit"
         },
         "nominal_literal": {
           "$ref": "#/$defs/HexLiteral"
@@ -1867,6 +2001,8 @@
       ]
     },
     "Crit_percent_tolerance": {
+      "title": "Tolerance (± %)",
+      "description": "The reading is the nominal value, give or take a percentage",
       "_comment": "Percent-tolerance criterion: `<nominal> [<unit>] +/- <pct> %` (e.g., `5.0 V +/- 5 %`, `100 +/- 5 %`); `unit` is `null` when the nominal has none. Parser emits as `tolerance_pct`.",
       "type": "object",
       "additionalProperties": false,
@@ -1877,28 +2013,31 @@
         "unit",
         "tol_pct"
       ],
+      "x-forms": [
+        "{ref} = {nominal_value}[ {unit}] +/- {tol_pct} %"
+      ],
       "properties": {
         "kind": {
           "const": "tolerance_pct"
         },
         "ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Reading",
+          "description": "The reading this limit checks",
+          "$ref": "#/$defs/ExpectedRef"
         },
         "nominal_value": {
+          "title": "Nominal",
+          "description": "The value aimed at",
           "type": "number"
         },
         "unit": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "title": "Unit",
+          "description": "The nominal's unit",
+          "$ref": "#/$defs/ExpectedUnit"
         },
         "tol_pct": {
+          "title": "Margin (%)",
+          "description": "How far from the nominal is allowed, in percent",
           "type": "number",
           "minimum": 0,
           "maximum": 100
@@ -1912,6 +2051,8 @@
       }
     },
     "Crit_template": {
+      "title": "Limit with names",
+      "description": "A limit written with ${...}, worked out each turn",
       "_comment": "An `## Expected` line holding a `${...}`, kept as written: in each turn each `${...}` is its value and the line it gives is read as any other (codegen, the guided run).",
       "type": "object",
       "additionalProperties": false,
@@ -1924,6 +2065,8 @@
           "const": "template"
         },
         "text": {
+          "title": "Line",
+          "description": "The limit as written",
           "allOf": [
             {
               "$ref": "#/$defs/LineText"
@@ -1981,7 +2124,208 @@
         }
       ]
     },
+    "ExpectedRef": {
+      "_comment": "The reading an `## Expected` check judges: one reading (`{3}` -> 3, `{Vout}`, `{Vrail[2]}`, `{EN_BASE + i}` as written), or a range of numbered or named readings judged one by one (`{1..16}` -> a range object, `{Vrail[3..7]}` as written). The forms reader's `reading` kind (parser/expected_refs.py).",
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "lo",
+            "hi"
+          ],
+          "properties": {
+            "kind": {
+              "const": "range"
+            },
+            "lo": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "hi": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      ]
+    },
+    "ExpectedOneRef": {
+      "_comment": "One reading of an `## Expected` check, never a range: a Difference's two readings, a Statistic's minus reading (`{3}` -> 3, `{Vout}` as written).",
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "string",
+          "minLength": 1
+        }
+      ]
+    },
+    "ExpectedRange": {
+      "_comment": "Several readings of an `## Expected` check (Rising or falling): a range of numbered readings (`{3..7}` -> `{kind: 'range', lo: 3, hi: 7}`) or a name's range as written (`Vrail[3..7]`, `Vrail[*]`). The forms reader's `readings` kind.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "lo",
+            "hi"
+          ],
+          "properties": {
+            "kind": {
+              "const": "range"
+            },
+            "lo": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "hi": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        {
+          "type": "string",
+          "minLength": 1
+        }
+      ]
+    },
+    "ExpectedRangeComputed": {
+      "_comment": "Several readings of a Statistic: as ExpectedRange, each bound also a name or arithmetic worked out in each turn (`{i..i+1}`, `{TEMP_BASE..TEMP_BASE+3}`, `Vrail[j..j+1]`).",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "lo",
+            "hi"
+          ],
+          "properties": {
+            "kind": {
+              "const": "range"
+            },
+            "lo": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "minLength": 1
+                }
+              ]
+            },
+            "hi": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "minLength": 1
+                }
+              ]
+            }
+          }
+        },
+        {
+          "type": "string",
+          "minLength": 1
+        }
+      ]
+    },
+    "ExpectedUnit": {
+      "_comment": "A unit of an `## Expected` check, or null when the values carry none: one of `x-units`, the engine's unit table (units.UNITS, every spelling; no `%`), the forms reader's choice of a unit and the suggestions Studio offers.",
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "x-units": [
+        "V",
+        "mV",
+        "kV",
+        "uV",
+        "µV",
+        "A",
+        "mA",
+        "kA",
+        "uA",
+        "µA",
+        "W",
+        "mW",
+        "kW",
+        "uW",
+        "µW",
+        "Hz",
+        "kHz",
+        "MHz",
+        "GHz",
+        "s",
+        "ms",
+        "us",
+        "µs",
+        "ns",
+        "Ohm",
+        "ohm",
+        "kOhm",
+        "MOhm",
+        "Ω",
+        "mΩ",
+        "kΩ",
+        "MΩ",
+        "deg",
+        "degC",
+        "kg",
+        "g",
+        "mg"
+      ]
+    },
+    "OneOfValue": {
+      "title": "Value",
+      "description": "One number it may equal",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "value"
+      ],
+      "x-forms": [
+        "{value}"
+      ],
+      "properties": {
+        "value": {
+          "title": "Value",
+          "description": "The number",
+          "type": "number"
+        },
+        "literal": {
+          "$ref": "#/$defs/HexLiteral"
+        }
+      }
+    },
     "Crit_eq_text": {
+      "title": "Text equals",
+      "description": "The text reading is exactly this",
       "_comment": "Programmatic exact string match. Used when a step reads a discrete textual value (e.g. digital input '0'/'1') and the runtime predicate is `m == target_text`.",
       "type": "object",
       "additionalProperties": false,
@@ -1990,19 +2334,28 @@
         "ref",
         "target_text"
       ],
+      "x-forms": [
+        "{ref} = {target_text:quoted}"
+      ],
       "properties": {
         "kind": {
           "const": "eq_text"
         },
         "ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Reading",
+          "description": "The reading this limit checks",
+          "$ref": "#/$defs/ExpectedRef"
         },
         "target_text": {
+          "title": "Text",
+          "description": "The text it must be",
           "type": "string"
         }
       }
     },
     "Crit_contains": {
+      "title": "Text contains",
+      "description": "The text reading contains this",
       "_comment": "Substring test on a text reading (a bus scan, an SPI transfer, a UART answer). Runtime predicate is `target_text in m`, no strip, no case folding.",
       "type": "object",
       "additionalProperties": false,
@@ -2011,19 +2364,28 @@
         "ref",
         "target_text"
       ],
+      "x-forms": [
+        "{ref} contains {target_text:quoted}"
+      ],
       "properties": {
         "kind": {
           "const": "contains"
         },
         "ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Reading",
+          "description": "The reading this limit checks",
+          "$ref": "#/$defs/ExpectedRef"
         },
         "target_text": {
+          "title": "Text",
+          "description": "The text it must contain",
           "type": "string"
         }
       }
     },
     "Crit_contains_any": {
+      "title": "Text contains one of",
+      "description": "The text reading contains at least one of these",
       "_comment": "`{N} contains one of [\"a\", \"b\", ...]`: two or more texts, PASS when any is a substring of the text reading (as `contains`).",
       "type": "object",
       "additionalProperties": false,
@@ -2032,14 +2394,21 @@
         "ref",
         "texts"
       ],
+      "x-forms": [
+        "{ref} contains one of {texts}"
+      ],
       "properties": {
         "kind": {
           "const": "contains_any"
         },
         "ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Reading",
+          "description": "The reading this limit checks",
+          "$ref": "#/$defs/ExpectedRef"
         },
         "texts": {
+          "title": "Texts",
+          "description": "Two or more texts",
           "type": "array",
           "minItems": 2,
           "items": {
@@ -2049,6 +2418,8 @@
       }
     },
     "Crit_contains_all": {
+      "title": "Text contains all of",
+      "description": "The text reading contains every one of these",
       "_comment": "`{N} contains all of [\"a\", \"b\", ...]`: two or more texts, PASS when every one is a substring of the text reading (as `contains`).",
       "type": "object",
       "additionalProperties": false,
@@ -2057,14 +2428,21 @@
         "ref",
         "texts"
       ],
+      "x-forms": [
+        "{ref} contains all of {texts}"
+      ],
       "properties": {
         "kind": {
           "const": "contains_all"
         },
         "ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Reading",
+          "description": "The reading this limit checks",
+          "$ref": "#/$defs/ExpectedRef"
         },
         "texts": {
+          "title": "Texts",
+          "description": "Two or more texts",
           "type": "array",
           "minItems": 2,
           "items": {
@@ -2074,6 +2452,8 @@
       }
     },
     "Crit_one_of": {
+      "title": "Is one of",
+      "description": "The reading equals one of these numbers",
       "_comment": "Equality with any of two or more numbers: `{N} one of [0x01, 0x02, 0x04] [<unit>]`. Each value keeps its type and, when written in hex, its spelling (`literal`); one `unit` (or `null`) for all. Same equality as `eq`.",
       "type": "object",
       "additionalProperties": false,
@@ -2083,46 +2463,37 @@
         "values",
         "unit"
       ],
+      "x-forms": [
+        "{ref} one of {values}[ {unit}]"
+      ],
       "properties": {
         "kind": {
           "const": "one_of"
         },
         "ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Reading",
+          "description": "The reading this limit checks",
+          "$ref": "#/$defs/ExpectedRef"
         },
         "values": {
+          "title": "Values",
+          "description": "Two or more numbers",
           "type": "array",
           "minItems": 2,
           "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "value"
-            ],
-            "properties": {
-              "value": {
-                "type": "number"
-              },
-              "literal": {
-                "$ref": "#/$defs/HexLiteral"
-              }
-            }
+            "$ref": "#/$defs/OneOfValue"
           }
         },
         "unit": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "title": "Unit",
+          "description": "The unit of the values (optional)",
+          "$ref": "#/$defs/ExpectedUnit"
         }
       }
     },
     "Crit_one_of_text": {
+      "title": "Text is one of",
+      "description": "The text reading is one of these",
       "_comment": "Equality with any of two or more texts: `{N} one of [\"OK\", \"DONE\"]`. Same equality as `eq_text`.",
       "type": "object",
       "additionalProperties": false,
@@ -2131,14 +2502,21 @@
         "ref",
         "texts"
       ],
+      "x-forms": [
+        "{ref} one of {texts}"
+      ],
       "properties": {
         "kind": {
           "const": "one_of"
         },
         "ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Reading",
+          "description": "The reading this limit checks",
+          "$ref": "#/$defs/ExpectedRef"
         },
         "texts": {
+          "title": "Texts",
+          "description": "Two or more texts",
           "type": "array",
           "minItems": 2,
           "items": {
@@ -2148,6 +2526,8 @@
       }
     },
     "Crit_regex_match": {
+      "title": "Text matches a pattern",
+      "description": "The text reading matches a regular expression",
       "_comment": "Regex-match criterion. Runtime predicate is `re.search(pattern, measured.strip())`. Used when a deterministic string read needs pattern matching rather than exact equality. `pattern` is preserved verbatim from the canonical text body between the `/` delimiters; `\\/` escapes a literal `/`.",
       "type": "object",
       "additionalProperties": false,
@@ -2156,20 +2536,29 @@
         "ref",
         "pattern"
       ],
+      "x-forms": [
+        "{ref} matches {pattern:regex}"
+      ],
       "properties": {
         "kind": {
           "const": "regex_match"
         },
         "ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Reading",
+          "description": "The reading this limit checks",
+          "$ref": "#/$defs/ExpectedRef"
         },
         "pattern": {
+          "title": "Pattern",
+          "description": "A regular expression, e.g. ^OK",
           "type": "string",
           "minLength": 1
         }
       }
     },
     "Crit_operator_decision": {
+      "title": "Operator's verdict",
+      "description": "The operator's pass or fail decides",
       "_comment": "Operator-judged criterion. Runtime SKIPS the predicate — the operator's verdict (PASS/FAIL/SKIP from `operator.judge`) is authoritative; the operator's free-form remark is stored as the measurement. `verdict_text` is the informational hint shown to the operator (the `(target = \"...\")` clause from the canonical text).",
       "type": "object",
       "additionalProperties": false,
@@ -2178,14 +2567,21 @@
         "ref",
         "verdict_text"
       ],
+      "x-forms": [
+        "{ref} operator decides {verdict_text:quoted}"
+      ],
       "properties": {
         "kind": {
           "const": "operator_decision"
         },
         "ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Reading",
+          "description": "The reading this limit checks",
+          "$ref": "#/$defs/ExpectedRef"
         },
         "verdict_text": {
+          "title": "Target",
+          "description": "What the operator was asked to judge",
           "type": "string"
         }
       }
@@ -2206,22 +2602,29 @@
       "_comment": "Tombstone: the `kind: is` form (singleton specialization of verdict_set) was specified in early Doc 04 §3.10 drafts but never matched the operator workflow for the same reason as verdict_set. Use `kind: operator_decision` for operator-judged criteria, or `kind: eq_text` for programmatic exact-string matches."
     },
     "Crit_diff": {
-      "_comment": "Cross-measurement criterion: `{N}: {lhs_ref} - {rhs_ref} <op> <limit_value> <limit_unit>.` Single kind discriminated by the `op` field. Operand refs are NAMED (`lhs_ref` / `rhs_ref`). All ref-shaped fields accept integer ref ids OR string arithmetic expressions (the latter when the criterion sits inside a `block_for.body`).",
+      "title": "Difference",
+      "description": "The difference of two readings against a limit",
+      "_comment": "Cross-measurement criterion: `{lhs_ref} - {rhs_ref} <op> <limit_value> [<limit_unit>]`. Single kind discriminated by the `op` field. Operand refs are NAMED (`lhs_ref` / `rhs_ref`), one reading each: integer ref ids OR string arithmetic expressions (the latter when the criterion sits inside a `block_for.body`).",
+      "x-forms": [
+        "{lhs_ref} - {rhs_ref} {op} {limit_value}[ {limit_unit}]"
+      ],
       "type": "object",
       "additionalProperties": false,
       "required": [
         "kind",
-        "ref",
         "op",
         "lhs_ref",
         "rhs_ref",
-        "limit_value"
+        "limit_value",
+        "limit_unit"
       ],
       "properties": {
         "kind": {
           "const": "diff"
         },
         "op": {
+          "title": "Comparison",
+          "description": "How the two sides compare: <, <=, >, >= or =",
           "enum": [
             "<",
             "<=",
@@ -2231,167 +2634,38 @@
           ],
           "_comment": "Comparator as written: <, <=, >, >=, =."
         },
-        "ref": {
-          "$ref": "#/$defs/CriterionRef"
-        },
         "lhs_ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "First reading",
+          "description": "The reading taken from",
+          "$ref": "#/$defs/ExpectedOneRef"
         },
         "rhs_ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Second reading",
+          "description": "The reading taken away",
+          "$ref": "#/$defs/ExpectedOneRef"
         },
         "limit_value": {
+          "title": "Limit",
+          "description": "The value the reading is compared with",
           "type": "number"
         },
         "limit_literal": {
           "$ref": "#/$defs/HexLiteral"
         },
         "limit_unit": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      }
-    },
-    "Crit_range_abs_each": {
-      "_comment": "`{N}: in [<lo_value>, <hi_value>] <unit> each.` — every element of the list-bound ref must lie in the closed interval. SKIP iff list is empty.",
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "kind",
-        "ref",
-        "lo_value",
-        "hi_value",
-        "unit"
-      ],
-      "properties": {
-        "kind": {
-          "const": "range_abs_each"
-        },
-        "ref": {
-          "$ref": "#/$defs/CriterionRef"
-        },
-        "lo_value": {
-          "type": "number"
-        },
-        "hi_value": {
-          "type": "number"
-        },
-        "unit": {
-          "type": "string",
-          "minLength": 1
-        }
-      }
-    },
-    "Crit_lt_each": {
-      "_comment": "`{N}: < <value> <unit> each.` — every element strictly less than the limit.",
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "kind",
-        "ref",
-        "limit_value",
-        "limit_unit"
-      ],
-      "properties": {
-        "kind": {
-          "const": "lt_each"
-        },
-        "ref": {
-          "$ref": "#/$defs/CriterionRef"
-        },
-        "limit_value": {
-          "type": "number"
-        },
-        "limit_unit": {
-          "type": "string",
-          "minLength": 1
-        }
-      }
-    },
-    "Crit_lte_each": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "kind",
-        "ref",
-        "limit_value",
-        "limit_unit"
-      ],
-      "properties": {
-        "kind": {
-          "const": "lte_each"
-        },
-        "ref": {
-          "$ref": "#/$defs/CriterionRef"
-        },
-        "limit_value": {
-          "type": "number"
-        },
-        "limit_unit": {
-          "type": "string",
-          "minLength": 1
-        }
-      }
-    },
-    "Crit_gt_each": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "kind",
-        "ref",
-        "limit_value",
-        "limit_unit"
-      ],
-      "properties": {
-        "kind": {
-          "const": "gt_each"
-        },
-        "ref": {
-          "$ref": "#/$defs/CriterionRef"
-        },
-        "limit_value": {
-          "type": "number"
-        },
-        "limit_unit": {
-          "type": "string",
-          "minLength": 1
-        }
-      }
-    },
-    "Crit_gte_each": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "kind",
-        "ref",
-        "limit_value",
-        "limit_unit"
-      ],
-      "properties": {
-        "kind": {
-          "const": "gte_each"
-        },
-        "ref": {
-          "$ref": "#/$defs/CriterionRef"
-        },
-        "limit_value": {
-          "type": "number"
-        },
-        "limit_unit": {
-          "type": "string",
-          "minLength": 1
+          "title": "Unit",
+          "description": "The unit of the values (optional)",
+          "$ref": "#/$defs/ExpectedUnit"
         }
       }
     },
     "Crit_monotonic": {
-      "_comment": "`{N}: monotonic <mode>.` — list-bound ref must satisfy a 4-mode monotonicity predicate. Vacuously PASS for length-1 lists; SKIP for length-0.",
+      "title": "Rising or falling",
+      "description": "A list of readings keeps going one way",
+      "_comment": "`{A..B} monotonic <mode>` — the readings of the range must satisfy a 4-mode monotonicity predicate. Vacuously PASS for length-1 lists; SKIP for length-0.",
+      "x-forms": [
+        "{ref} monotonic {mode}"
+      ],
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -2404,9 +2678,13 @@
           "const": "monotonic"
         },
         "ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Readings",
+          "description": "The readings that must keep going one way",
+          "$ref": "#/$defs/ExpectedRange"
         },
         "mode": {
+          "title": "Direction",
+          "description": "Which way the readings must go",
           "enum": [
             "increasing",
             "decreasing",
@@ -2464,6 +2742,8 @@
       }
     },
     "Block_for_iter_range_float": {
+      "title": "Sweep",
+      "description": "Values from one to another by a step",
       "_comment": "Float range form: `@FOR v IN A..B STEP S` where any of A/B/S is a float. Required to express continuous sweeps.",
       "type": "object",
       "additionalProperties": false,
@@ -2478,6 +2758,8 @@
           "const": "range_float"
         },
         "start": {
+          "title": "From",
+          "description": "The first value",
           "anyOf": [
             {
               "type": "number"
@@ -2488,6 +2770,8 @@
           ]
         },
         "stop": {
+          "title": "To",
+          "description": "The last value",
           "anyOf": [
             {
               "type": "number"
@@ -2498,6 +2782,8 @@
           ]
         },
         "step": {
+          "title": "Step",
+          "description": "The increment, never 0",
           "anyOf": [
             {
               "type": "number",
@@ -2513,6 +2799,8 @@
       }
     },
     "Block_for_iter_name": {
+      "title": "Named count or table",
+      "description": "A @LET count (1 to n) or a @TABLE's rows",
       "_comment": "Bare-name iterable: `@FOR i IN n` where `n` is either a `@LET`-bound integer (iterate 1..n) or a `@TABLE` reference (iterate rows). Disambiguation is deferred to codegen because both forms are syntactically identical.",
       "type": "object",
       "additionalProperties": false,
@@ -2525,25 +2813,58 @@
           "const": "name"
         },
         "name": {
+          "title": "Name",
+          "description": "The @LET or @TABLE name",
           "type": "string",
           "pattern": "^[a-zA-Z_][a-zA-Z0-9_]*$"
         }
       }
     },
     "Crit_aggregate": {
-      "_comment": "Aggregate criterion: mean|min|max|sum|count|rms over a range of refs — numbers (`range_lo`, `range_hi`) or a name's as written (`ref`: `Vrail[3..7]`, `Vrail[*]`), exactly one — optionally minus a single ref, compared via op (<, <=, >, >=, =) against a numeric limit, or `in` bounds (`lo_value`, `hi_value`, the flags as Crit_range's, the unit in `limit_unit`). Parser emits this for the text forms `mean({A..B}) <op> <num> [unit].`, `mean({A..B}) - {N} <op> <num> [unit].` and `mean({A..B}) [not] in [lo, hi] [unit].`.",
+      "title": "Statistic",
+      "description": "The mean, min, max, sum, count or RMS of several readings against a limit",
+      "_comment": "Aggregate criterion: mean|min|max|sum|count|rms over a range of readings in `ref` (a range object `{kind: 'range', lo, hi}`, its bounds numbers or arithmetic, or a name's range as written: `Vrail[3..7]`, `Vrail[*]`), optionally minus a single ref, compared via op (<, <=, >, >=, =) against a numeric limit, or `in` bounds (`lo_value`, `hi_value`, the flags as Crit_range's, the unit in `limit_unit`). The text forms `mean({A..B}) <op> <num> [unit]`, `mean({A..B}) - {N} <op> <num> [unit]` and `mean({A..B}) [not] in [lo, hi] [unit]`.",
+      "x-forms": [
+        "{func}({ref})[ - {minus_ref}] {op} {limit_value}[ {limit_unit}]",
+        {
+          "text": "{func}({ref})[ - {minus_ref}] in {bounds}[ {limit_unit}]",
+          "set": {
+            "op": "in"
+          }
+        },
+        {
+          "text": "{func}({ref})[ - {minus_ref}] not in {bounds}[ {limit_unit}]",
+          "set": {
+            "op": "in",
+            "negated": true
+          }
+        }
+      ],
+      "x-words": {
+        "op": {
+          "<": "<",
+          "<=": "<=",
+          ">": ">",
+          ">=": ">=",
+          "=": "="
+        }
+      },
       "type": "object",
       "additionalProperties": false,
       "required": [
         "kind",
         "func",
-        "op"
+        "ref",
+        "op",
+        "limit_unit"
       ],
       "properties": {
         "kind": {
           "const": "aggregate"
         },
         "func": {
+          "title": "Statistic",
+          "description": "What is worked out from the readings",
           "enum": [
             "mean",
             "min",
@@ -2554,19 +2875,18 @@
           ]
         },
         "ref": {
-          "type": "string",
-          "minLength": 1
-        },
-        "range_lo": {
-          "$ref": "#/$defs/CriterionRef"
-        },
-        "range_hi": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Readings",
+          "description": "The readings it is worked out from: {3..7}, or a named range, e.g. Vrail[3..7]",
+          "$ref": "#/$defs/ExpectedRangeComputed"
         },
         "minus_ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Minus reading",
+          "description": "A reading taken away from the result (optional)",
+          "$ref": "#/$defs/ExpectedOneRef"
         },
         "op": {
+          "title": "Comparison",
+          "description": "How the result compares: <, <=, >, >=, = or in a range",
           "enum": [
             "<",
             "<=",
@@ -2577,52 +2897,50 @@
           ]
         },
         "limit_value": {
+          "title": "Limit",
+          "description": "The value the reading is compared with",
           "type": "number"
         },
         "limit_literal": {
           "$ref": "#/$defs/HexLiteral"
         },
         "lo_value": {
+          "title": "From",
+          "description": "The low end of the range",
           "type": "number"
         },
         "lo_literal": {
           "$ref": "#/$defs/HexLiteral"
         },
         "hi_value": {
+          "title": "To",
+          "description": "The high end of the range",
           "type": "number"
         },
         "hi_literal": {
           "$ref": "#/$defs/HexLiteral"
         },
         "lo_open": {
+          "title": "From excluded",
+          "description": "The reading must be above From, never equal to it",
           "const": true
         },
         "hi_open": {
+          "title": "To excluded",
+          "description": "The reading must be below To, never equal to it",
           "const": true
         },
         "negated": {
+          "title": "Outside",
+          "description": "The reading must be outside the range instead",
           "const": true
         },
         "limit_unit": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "title": "Unit",
+          "description": "The unit of the values (optional)",
+          "$ref": "#/$defs/ExpectedUnit"
         }
       },
-      "oneOf": [
-        {
-          "required": [
-            "range_lo",
-            "range_hi"
-          ]
-        },
-        {
-          "required": [
-            "ref"
-          ]
-        }
-      ],
       "if": {
         "properties": {
           "op": {
@@ -2677,6 +2995,8 @@
       }
     },
     "Crit_eq_digital": {
+      "title": "Logic level",
+      "description": "The reading is logic 0 or 1",
       "_comment": "Digital-logic equality: `{N}: == '0'.` or `{N}: == '1'.`. Disambiguates from PWM-duty equality (`{N}: == 1.` parses as eq with target_value=1). Use this form when the ref holds a digital read (a pack op binding a `digital` reading). The single quotes mirror the Set-side digital-write dispatch syntax.",
       "type": "object",
       "additionalProperties": false,
@@ -2685,14 +3005,21 @@
         "ref",
         "target_value"
       ],
+      "x-forms": [
+        "{ref} = '{target_value}'"
+      ],
       "properties": {
         "kind": {
           "const": "eq_digital"
         },
         "ref": {
-          "$ref": "#/$defs/CriterionRef"
+          "title": "Reading",
+          "description": "The reading this limit checks",
+          "$ref": "#/$defs/ExpectedRef"
         },
         "target_value": {
+          "title": "Level",
+          "description": "0 or 1",
           "enum": [
             0,
             1
@@ -2701,6 +3028,8 @@
       }
     },
     "Crit_expr": {
+      "title": "Compare calculations",
+      "description": "A calculation compared with another: {1} <= {2} + 0.8 V",
       "_comment": "`<expr> <cmp> <expr>` — general expression comparison. Used when neither side reduces to a single ref or a recognized prefix form (e.g. `{1} <= {2} + 0.8 V`, `{1} <= {2} + {3}`, `{1} = {2}`). A unit follows a number (`lit.unit`); the criterion has none of its own.",
       "type": "object",
       "additionalProperties": false,
@@ -2710,14 +3039,21 @@
         "op",
         "rhs"
       ],
+      "x-forms": [
+        "{lhs:calculation} {op} {rhs:calculation}"
+      ],
       "properties": {
         "kind": {
           "const": "expr"
         },
         "lhs": {
+          "title": "Left side",
+          "description": "Readings, numbers and names with + - * /",
           "$ref": "#/$defs/Operand"
         },
         "op": {
+          "title": "Comparison",
+          "description": "How the two sides compare: <, <=, >, >= or =",
           "enum": [
             "<",
             "<=",
@@ -2727,11 +3063,15 @@
           ]
         },
         "rhs": {
+          "title": "Right side",
+          "description": "Readings, numbers and names with + - * /",
           "$ref": "#/$defs/Operand"
         }
       }
     },
     "Crit_expr_in": {
+      "title": "Calculated range",
+      "description": "A calculation lies between two values",
       "_comment": "`<expr> in [lo, hi] [<unit>]` — a range on a computed value (`{3} / 256 in [20, 30]`): the bounds, unit and flags of Crit_range, `lhs` names at least one ref and its numbers carry no unit. A lone ref is Crit_range.",
       "type": "object",
       "additionalProperties": false,
@@ -2743,51 +3083,74 @@
         "hi_value",
         "unit"
       ],
+      "x-forms": [
+        {
+          "text": "{lhs:calculation} in {bounds}[ {unit}]",
+          "set": {
+            "op": "in"
+          }
+        },
+        {
+          "text": "{lhs:calculation} not in {bounds}[ {unit}]",
+          "set": {
+            "op": "in",
+            "negated": true
+          }
+        }
+      ],
       "properties": {
         "kind": {
           "const": "expr"
         },
         "lhs": {
+          "title": "Calculation",
+          "description": "Readings, numbers and names with + - * /",
           "$ref": "#/$defs/Operand"
         },
         "op": {
           "const": "in"
         },
         "lo_value": {
+          "title": "From",
+          "description": "The low end of the range",
           "type": "number"
         },
         "lo_literal": {
           "$ref": "#/$defs/HexLiteral"
         },
         "hi_value": {
+          "title": "To",
+          "description": "The high end of the range",
           "type": "number"
         },
         "hi_literal": {
           "$ref": "#/$defs/HexLiteral"
         },
         "lo_open": {
+          "title": "From excluded",
+          "description": "The reading must be above From, never equal to it",
           "const": true
         },
         "hi_open": {
+          "title": "To excluded",
+          "description": "The reading must be below To, never equal to it",
           "const": true
         },
         "negated": {
+          "title": "Outside",
+          "description": "The reading must be outside the range instead",
           "const": true
         },
         "unit": {
-          "oneOf": [
-            {
-              "type": "string",
-              "minLength": 1
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "title": "Unit",
+          "description": "The unit of the values (optional)",
+          "$ref": "#/$defs/ExpectedUnit"
         }
       }
     },
     "Crit_logic": {
+      "title": "Either / both",
+      "description": "Two or more limits joined by or / and",
       "_comment": "`or` / `and` over two or more full criteria (`{1} < 1 or {1} > 2`, `({1} < 1 or {1} > 2) and {2} = \"OK\"`). A part with the same `op` is flattened in; one with the other `op` is a parenthesised group. Verdict (Kleene): `or` PASS when a part passes, FAIL when every part fails; `and` FAIL when a part fails, PASS when every part passes; SKIP otherwise. A part of the same `op` as its parent is refused: it is written flattened.",
       "type": "object",
       "additionalProperties": false,
@@ -2796,17 +3159,24 @@
         "op",
         "parts"
       ],
+      "x-forms": [
+        "{parts:criteria}"
+      ],
       "properties": {
         "kind": {
           "const": "logic"
         },
         "op": {
+          "title": "Join",
+          "description": "or: one limit must pass; and: every limit must pass",
           "enum": [
             "or",
             "and"
           ]
         },
         "parts": {
+          "title": "Limits",
+          "description": "Two or more limits",
           "type": "array",
           "minItems": 2,
           "items": {
@@ -3327,15 +3697,18 @@
         "W",
         "deg",
         "degC",
+        "g",
         "kA",
         "kHz",
         "kOhm",
         "kV",
         "kW",
+        "kg",
         "kΩ",
         "mA",
         "mV",
         "mW",
+        "mg",
         "ms",
         "mΩ",
         "ns",
@@ -3355,7 +3728,9 @@
       "_comment": "A unit of the one unit table (rules_packager_base.test_helpers.UNITS), or `%` — never empty."
     },
     "Op_call": {
-      "_comment": "`Call <module>.<function>(<arg>, ...)[ (timeout = <t> <unit>)][ as <out>, ...].` step: runs a project function (functions/<module>.py) on values and binds what it returns. `args` is always present; `timeout` / `timeout_unit` and `outputs` only when written. An output's `ref` is an integer slot id or the text written (a name, arithmetic, a range `11..20`, `H[1..10]`); its `unit` is the unit the function returns (stored in SI). The parser keeps what the schema cannot: no name part starting with `_` or a Python keyword, keywords after positionals and once each, a time limit above 0.",
+      "title": "Call a function or phase",
+      "description": "Run something from the project's functions/",
+      "_comment": "`Call <module>.<function>(<arg>, ...)[ (timeout = <t> <unit>)][ as <out>, ...].` step: runs a project function or OpenHTF phase (functions/<module>.py) on values and binds what it returns. `args` is always present; `timeout` / `timeout_unit` and `outputs` only when written. An output's `ref` is an integer slot id or the text written (a name, arithmetic, a range `11..20`, `H[1..10]`); its `name` the phase reading it binds, OpenHTF's measurement name (`as Vin={5}`, quoted when it is no Python name: `as \"rise time\"={5}`; all outputs named or none); its `unit` is the unit the function returns (stored in SI). The parser keeps what the schema cannot: no name part starting with `_` or a Python keyword, keywords after positionals and once each, a time limit above 0.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -3379,31 +3754,38 @@
         "rationale": {
           "$ref": "#/$defs/RationaleString"
         },
-        "template_version": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 1
-        },
         "function": {
+          "title": "Function",
+          "description": "Its name as module.function, from the project's functions/",
           "type": "string",
           "pattern": "^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$"
         },
         "args": {
+          "title": "Arguments",
+          "description": "The values passed in, and a phase's instruments",
           "type": "array",
           "items": {
             "$ref": "#/$defs/CallArg"
           }
         },
         "timeout": {
+          "title": "Time limit",
+          "description": "Stop the call after this long (optional)",
           "$ref": "#/$defs/NumberOrLoopVarRef"
         },
         "timeout_unit": {
+          "title": "Unit",
+          "description": "The unit of the time limit",
           "$ref": "#/$defs/TimeUnit"
         },
         "outputs": {
+          "title": "Results",
+          "description": "The readings what it returns is kept as",
           "type": "array",
           "minItems": 1,
           "items": {
+            "title": "Result",
+            "description": "One reading what the function returns is kept as",
             "type": "object",
             "additionalProperties": false,
             "required": [
@@ -3411,9 +3793,19 @@
             ],
             "properties": {
               "ref": {
+                "title": "Reading",
+                "description": "The reading it is kept as",
                 "$ref": "#/$defs/CriterionRef"
               },
+              "name": {
+                "title": "Phase reading",
+                "description": "The phase's reading this keeps (Vin={5})",
+                "type": "string",
+                "pattern": "\\S"
+              },
               "unit": {
+                "title": "Unit",
+                "description": "The unit the function returns",
                 "$ref": "#/$defs/Unit"
               }
             }
@@ -3430,6 +3822,8 @@
       }
     },
     "CallArg": {
+      "title": "Argument",
+      "description": "One value passed to the function or phase",
       "_comment": "A Call argument: its value, the unit it was written with (passed in SI), its keyword `name` when written `name=value`.",
       "type": "object",
       "additionalProperties": false,
@@ -3438,19 +3832,25 @@
       ],
       "properties": {
         "value": {
+          "title": "Value",
+          "description": "A number, a reading, a text, a name or an instrument",
           "$ref": "#/$defs/CallValue"
         },
         "unit": {
+          "title": "Unit",
+          "description": "The value's unit (optional)",
           "$ref": "#/$defs/Unit"
         },
         "name": {
+          "title": "Parameter",
+          "description": "The parameter's name, when written name=value",
           "type": "string",
           "pattern": "^[A-Za-z][A-Za-z0-9_]*$"
         }
       }
     },
     "CallValue": {
-      "_comment": "A Call argument's value: a ref (a name range or `[*]` as written: a list), a range of refs (a list), a number (`true` / `false` for TRUE / FALSE; a hex one keeps its spelling), a minus sign on a number (a hex one), a quoted text, a `${name}`.",
+      "_comment": "A Call argument's value: a ref (a name range or `[*]` as written: a list), a range of refs (a list), a number (`true` / `false` for TRUE / FALSE; a hex one keeps its spelling), a minus sign on a number (a hex one), a quoted text, a `${name}`, an instrument declared in `## Equipment` (a phase's slot, by keyword).",
       "oneOf": [
         {
           "$ref": "#/$defs/RefNode"
@@ -3482,6 +3882,23 @@
         },
         {
           "$ref": "#/$defs/NameNode"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "equipment"
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Z][A-Z0-9_]{0,31}$"
+            }
+          }
         }
       ]
     },

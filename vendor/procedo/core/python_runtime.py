@@ -5,6 +5,9 @@ a private runtime. uv owns downloading, extraction and installation locking. Its
 installations are private to Procedo and retained: deleting one would break every
 venv based on it. All processes belong to the caller's setup job, including
 interpreter probes.
+
+Also the app's own interpreter as its helper children run it (:func:`child_python`: the
+process that reads Python files, Studio's MCP tools).
 """
 
 from __future__ import annotations
@@ -38,6 +41,16 @@ _PROBE = (
 
 class RuntimeSetupError(RuntimeError):
     """Runtime setup failed, with a short cause followed by diagnostic output."""
+
+
+def child_python(executable: str | None = None) -> str:
+    """This app's own interpreter as a child process is started with: on Windows its
+    ``python.exe``, never ``pythonw.exe`` (no console: its stdio pipes are not reliable; the
+    child hides its console with ``CREATE_NO_WINDOW``)."""
+    python = Path(sys.executable if executable is None else executable)
+    if python.name.lower() == "pythonw.exe":
+        return str(python.with_name("python.exe"))
+    return str(python)
 
 
 def _architecture() -> str:
@@ -184,7 +197,7 @@ def ensure(tag: str, *, job: ProcessJob, progress: Callable[[str], None]) -> Pat
     job.check_stopped()
     if tag == venv_key.builder_tag():
         # The base, not the app's venv: a venv made from a venv is based on its base.
-        python = Path(sys._base_executable)
+        python = Path(child_python(sys._base_executable))
     else:
         python = _private_runtime(request, job=job, progress=progress)
     verify(python, tag, job=job)

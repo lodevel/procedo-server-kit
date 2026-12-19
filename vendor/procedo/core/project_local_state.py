@@ -47,10 +47,7 @@ memo a cache sitting on the local disk would disappear mid-session on a dropped
 SMB connection. Only a resolved answer is kept, so a project whose id is minted a
 moment later is not remembered as having none.
 
-There is no compatibility path: an in-project ``.venv`` is not read and not
-migrated. The per-project ``.venv`` this layout itself used before the pool is not
-read either — the start-up sweep simply deletes it (:func:`remove_legacy_venvs`),
-because it is app-owned, re-creatable, and the disk it occupies is the point.
+An in-project ``.venv`` is not read.
 """
 
 from __future__ import annotations
@@ -58,15 +55,19 @@ from __future__ import annotations
 import logging
 import os
 import re
-import shutil
 import sys
+import threading
 import unicodedata
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import app_identity, evidence_store_fs
 from .app_settings import get_app_settings_file
 from .paths import is_link
 from .project_identity import read_project_id
+
+if TYPE_CHECKING:
+    from .file_cache import FileCache
 
 logger = logging.getLogger(__name__)
 
@@ -80,12 +81,15 @@ _INDEX_CACHE_DIR_NAME = "evidence_index"
 #: THIS MACHINE's persistent UNSAFE latch (:func:`bench_unsafe_file`) — one file,
 #: not one per project: the bench's instruments are unsafe whatever is open.
 _BENCH_UNSAFE_NAME = "bench_unsafe.json"
+#: THIS MACHINE's bench holder lock (:func:`bench_holder_file`): one per PC, as the latch.
+_BENCH_HOLDER_NAME = "bench_holder.lock"
 #: One bench's own working state that used to live in the project folder and travel
 #: with it (:func:`bench_state_file`): the preflight's last answers, the
 #: last-seen instrument identities and the tests' instrument addresses and remote/manual
 #: (``bench_values``), all of which describe the hardware on THIS PC; the board details
-#: last typed in its header (``run_fields``), the board on THIS bench; and the tests this PC
-#: last exported (``export_choice``).
+#: last typed in its header (``run_fields``), the board on THIS bench; the tests this PC
+#: last exported, and in which language (``export_choice``); and the Bench Sandbox's text and
+#: its instruments' addresses on this PC (``bench.sandbox_state``).
 _BENCH_STATE_NAMES = frozenset(
     {
         "bench_preflight.json",
@@ -93,6 +97,8 @@ _BENCH_STATE_NAMES = frozenset(
         "bench_values.json",
         "run_fields.json",
         "export_choice.json",
+        "export_languages.json",
+        "sandbox.json",
     }
 )
 
@@ -131,9 +137,19 @@ _MACHINE_STATE = frozenset(
 
 #: Resolved state folders, keyed by the project root as this process spelled it.
 _RESOLVED: dict[str, Path] = {}
+#: One resolution of a project at a time: two workers of one project open asking at once both
+#: found no folder and both claimed one, the second a ``-2`` beside the first. Per project: one
+#: asking for its own never waits on another project's (read on a share).
+_resolving: dict[str, threading.Lock] = {}
+_resolving_lock = threading.Lock()
 #: Moves on every :func:`forget_resolved`: what was remembered about a project's bundle
 #: before it may be stale (:func:`resolution_generation`).
 _generation = 0
+
+
+def application_library_root() -> Path:
+    """The per-account base for the installed application's packages and bundles."""
+    return app_identity.local_data_dir()
 
 
 def is_machine_state(name: str) -> bool:
@@ -203,6 +219,13 @@ def namespace(project_path: Path | str, project_id: str) -> str:
     return f"{readable_name(Path(project_path).name)}__{readable_name(project_id[:8])}"
 
 
+def namespace_name(folder_name: str) -> str:
+    """The readable name a :func:`namespace` *folder_name* was made of (``Power__1a2b3c4d`` ->
+    ``Power``), *folder_name* itself when it has no ``__<id8>``. No I/O."""
+    name, sep, _id = folder_name.rpartition("__")
+    return name if sep and name else folder_name
+
+
 def _marker_id(folder: Path) -> str:
     """The project_id a state folder claims, or ``""`` when it claims none."""
     try:
@@ -261,23 +284,29 @@ def _resolve(project_path: Path | str, *, create: bool) -> Path | None:
     project_path = Path(project_path)
     key = os.path.normcase(os.path.abspath(project_path))
     resolved = _RESOLVED.get(key)
-    if resolved is not None:
+    if resolved is not None:  # known: never waits on a worker resolving another project
         return resolved
-    project_id = read_project_id(project_path)
-    if not project_id:
-        return None
-    root = local_root()
-    try:
-        resolved = _existing(root, project_id)
-        if resolved is None:
-            if not create:
-                return None
-            resolved = _claim(root, namespace(project_path, project_id), project_id)
-    except OSError:
-        logger.warning("No machine-local state for %s", project_path, exc_info=True)
-        return None
-    _RESOLVED[key] = resolved
-    return resolved
+    with _resolving_lock:
+        resolving = _resolving.setdefault(key, threading.Lock())
+    with resolving:
+        resolved = _RESOLVED.get(key)
+        if resolved is not None:  # resolved while this one waited
+            return resolved
+        project_id = read_project_id(project_path)
+        if not project_id:
+            return None
+        root = local_root()
+        try:
+            resolved = _existing(root, project_id)
+            if resolved is None:
+                if not create:
+                    return None
+                resolved = _claim(root, namespace(project_path, project_id), project_id)
+        except OSError:
+            logger.warning("No machine-local state for %s", project_path, exc_info=True)
+            return None
+        _RESOLVED[key] = resolved
+        return resolved
 
 
 def state_dir(project_path: Path | str) -> Path | None:
@@ -331,45 +360,11 @@ def imports_root() -> Path:
 
 
 def report_templates_root() -> Path:
-    """The library report templates a project zip carried (``<id>/<version>``), kept on this
+    """The report templates a project zip carried (``<source>/<id>/<version>``), kept on this
     PC for good to draw the reports that name them again (``report_rebuild``). Beside the local
     root and not in the library: no template discovery scans it, so a carried template never
     becomes the template of a future report."""
     return local_root().parent / "report_templates"
-
-
-def remove_legacy_venvs() -> int:
-    """Delete the per-project ``.venv`` folders the one-venv-per-project layout left.
-
-    Nothing reads them since the pool: they are app-owned, re-creatable, and each is
-    the hundreds of megabytes this change exists to give back. Everything else in a
-    state folder — the media cache, the sync's origin record and trash — is another
-    concern's and is not touched. Re-proved right here, as every delete in this repo
-    is: the parent must be the state root, the folder must carry the marker that says
-    it is a project's state, and a link is refused outright. Returns how many went.
-    """
-    root = local_root()
-    removed = 0
-    for state in sorted(root.iterdir()) if root.is_dir() else ():
-        if not state.is_dir() or state.parent != root or not _marker_id(state):
-            continue
-        for name in (_VENV_DIR_NAME, _INSTALL_RECORD_NAME):
-            stale = state / name
-            try:
-                # A JUNCTION answers False to ``is_symlink`` and True to ``is_dir`` on
-                # Windows, so it would be walked into as if it were the old venv —
-                # ``rmtree`` then refuses the reparse point and this logs a traceback
-                # on every single start-up, for ever. Refused here instead.
-                if is_link(stale) or not stale.exists():
-                    continue
-                if stale.is_dir():
-                    shutil.rmtree(stale)
-                else:
-                    stale.unlink()
-                removed += 1
-            except OSError:
-                logger.warning("Could not remove the retired %s", stale, exc_info=True)
-    return removed
 
 
 #: The suffix of a working copy set aside to be removed (``working_copy_cleanup``, *Forget*). It
@@ -521,6 +516,19 @@ def bench_unsafe_file() -> Path | None:
     return root / _BENCH_UNSAFE_NAME
 
 
+def bench_holder_file() -> Path | None:
+    """Where THIS MACHINE's bench holder lock lives (``bench_holder``): beside the UNSAFE latch,
+    and for the same reason one per PC — the instruments in front of this bench are held
+    whatever project a window has open. ``None`` when the app-data root cannot be made."""
+    root = local_root().parent
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        logger.warning("No machine-local state root for the bench holder lock", exc_info=True)
+        return None
+    return root / _BENCH_HOLDER_NAME
+
+
 def bench_state_file(project_path: Path | str, name: str) -> Path | None:
     """Where one bench's own working state for a project lives; ``None`` without an id.
 
@@ -540,18 +548,18 @@ def bench_state_file(project_path: Path | str, name: str) -> Path | None:
     return state / name if state is not None else None
 
 
-def install_record(project_path: Path | str) -> Path | None:
+def install_record(project_path: Path | str, files: FileCache | None = None) -> Path | None:
     """Where the record of what was installed into THIS venv lives.
 
     It describes the venv, so it lives beside it — which is now the shared pool
     folder. In the project it was a claim every bench inherited and none of them
     could check: bench A upgrades the bundle, bench B reads declared == installed
     beside a venv still holding the old wheels and calls it in sync. ``None``
-    without a bundle, as the venv is.
+    without a bundle, as the venv is. *files*: as ``venv_key.read_bundle_manifest``.
     """
     from . import venv_pool
 
-    folder = venv_pool.placement(project_path)
+    folder = venv_pool.placement(project_path, files)
     return venv_pool.install_record_in(folder) if folder is not None else None
 
 
@@ -562,16 +570,26 @@ def venv_python(venv: Path) -> Path:
     return venv / "bin" / "python"
 
 
-def existing_venv_python(project_path: Path | str) -> Path | None:
+def site_packages_in(venv: Path) -> Path:
+    """Where *venv* installs its packages (``Lib`` on Windows, ``lib/python3.x`` elsewhere), no
+    Python started. Raises FileNotFoundError when it has none."""
+    for packages in (venv / "Lib" / "site-packages", *venv.glob("lib/python*/site-packages")):
+        if packages.is_dir():
+            return packages
+    raise FileNotFoundError(f"No site-packages folder in {venv}.")
+
+
+def existing_venv_python(project_path: Path | str, files: FileCache | None = None) -> Path | None:
     """This project's interpreter, or ``None`` when there is no venv to run.
 
     Read-only: nothing is made to answer it. Every run and every display sweep asks
     this, of whatever path the caller has. A build that was interrupted is not an
-    answer — only a pool folder whose ``.complete`` marker was written is.
+    answer — only a pool folder whose ``.complete`` marker was written is. *files*: as
+    ``venv_key.read_bundle_manifest``.
     """
     from . import venv_pool
 
-    folder = venv_pool.resolve(project_path)
+    folder = venv_pool.resolve(project_path, files)
     if folder is None:
         return None
     python = venv_python(venv_pool.venv_in(folder))

@@ -67,14 +67,21 @@ class Stamp:
     with a server time and a local one with a local one, never across machines.
 
     ``version`` is the storage's own "these are still the same bytes" token: the
-    ``sha256:`` of the bytes on a server that versions its files (the web server, whose
-    stamps carry no time). FTPS and a filesystem have nothing of the sort and leave it
-    ``""``: they compare on ``(size, mtime)``.
+    ``sha256:`` of the bytes on a server that versions its files (the web server, the
+    database). FTPS and a filesystem have nothing of the sort and leave it
+    ``""``: they compare on ``(size, mtime)``. Beside a version, ``mtime`` is when the server
+    stored it (0: not told), shown and never compared.
     """
 
     size: int
-    mtime: float
+    mtime: float = field(hash=False)
     version: str = ""
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Stamp):
+            return NotImplemented
+        same_time = bool(self.version) or self.mtime == other.mtime
+        return (self.size, self.version) == (other.size, other.version) and same_time
 
 
 @dataclass(frozen=True)
@@ -131,6 +138,15 @@ class Origin:
     releases_failed: dict[str, str] = field(default_factory=dict)
     bundle_server: str = ""
     bundle_local: str = ""
+
+    def entry(self) -> dict[str, Any]:
+        """Its server as an evidence entry names it: the record keeps its switches as JSON
+        booleans (Bench's own typed format, read by :mod:`project_transport`), an entry as
+        ``"on"``/``"off"``."""
+        from .evidence_remote_cache import switch
+
+        params = {k: switch(v) if isinstance(v, bool) else v for k, v in self.params.items()}
+        return {"backend": self.backend, "params": params}
 
 
 @dataclass(frozen=True)

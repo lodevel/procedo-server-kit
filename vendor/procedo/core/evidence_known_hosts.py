@@ -33,8 +33,7 @@ SECTION = "evidence_known_hosts"
 
 
 def _pins(data: dict[str, Any] | None = None) -> dict[str, Any]:
-    found = (data if data is not None else app_settings.load_app_settings()).get(SECTION)
-    return found if isinstance(found, dict) else {}
+    return app_settings.typed(SECTION, dict, {}, data)
 
 
 def _pin(server: str) -> dict[str, Any]:

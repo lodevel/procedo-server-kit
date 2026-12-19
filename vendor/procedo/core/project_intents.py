@@ -4,12 +4,14 @@
 A file missing from a working copy reaches the source only once somebody approves it by path:
 a disappearance nobody explains may be a crashed write or an Explorer slip, and the source may
 hold the last copy. Studio's *Delete test* and *Rename test* are not that: the person asked for
-them. They note the folder they are taking away here, in the copy's machine-local state folder,
-and a pass counts each path under a noted folder as approved. Anything else still asks.
+them; nor is a bundle import, which replaces ``bundle/`` whole (``project_bundle``). They note
+what they are taking away here, in the copy's machine-local state folder — a test's folder, the
+files the new bundle no longer has — and a pass counts each path under a noted one as approved.
+Anything else still asks.
 
-* :func:`note_removed` — Studio, right BEFORE the folder leaves its name, so no look at the copy
+* :func:`note_removed` — right BEFORE the folder or file leaves its name, so no look at the copy
   finds it gone and unexplained; a rename names where it goes (*moved_to*). :func:`withdraw` when
-  the folder stayed after all (the rename failed).
+  it stayed after all (the rename or the import failed).
 * :func:`explained` — the offline count: which missing paths are the app's own (not questions).
 * :func:`approved` — the pass: which of the deletes it planned the app asked for, and may go now.
 * :func:`settle` — the pass, at its end: drops the notes that are done.
@@ -27,7 +29,7 @@ A note approves nothing it should not:
 * it is dropped once nothing is left under it on the share, or once a pass that began after it
   was written finds its folder in the copy. A note written while a pass runs is not that pass's.
 
-Two processes write the note (Studio adds, the syncing Bench drops), so every change is made
+Two processes write the note (Studio or an import adds, the syncing Bench drops), so every change is made
 under the operating system's lock on ``intents.lock`` beside it, and the file is replaced whole.
 Qt-free, stdlib only.
 """
@@ -36,6 +38,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
 from collections.abc import Iterable, Iterator
@@ -44,6 +47,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import atomic_write, project_identity, project_local_state, project_origin
+from .project_key_files import PRIVATE_KEY, private_key
 from .project_never_travels import exclusion
 
 log = logging.getLogger(__name__)
@@ -184,20 +188,54 @@ def note_removed(
     everything under it) from *working_copy* — moving them to *moved_to* for a rename. ``False``
     when nothing was noted: the folder is not the working copy its record describes, or it has
     no state folder — its deletes then ask, as before."""
+    return bool(record_removals(working_copy, paths, moved_to=moved_to))
+
+
+def record_removals(
+    working_copy: Path | str, paths: Iterable[Path | str], *, moved_to: Path | str | None = None
+) -> dict[str, tuple[Intent | None, Intent]]:
+    """Write the removal notes, retaining their previous and new values for a conditional rollback."""
     working_copy = Path(working_copy)
     if not _own(working_copy):
-        return False  # a project on this disk, or another folder of the same project
+        return {}  # a project on this disk, or another folder of the same project
     wanted = [rel for rel in (_relative(working_copy, p) for p in paths) if rel]
     target = _relative(working_copy, moved_to) if moved_to is not None else ""
     note = _file(working_copy, create=True)
     if note is None or not wanted or target is None:
-        return False
+        return {}
     with _locked(note):
         removed = _read(note, working_copy)
-        for rel in wanted:
-            removed[rel] = Intent(time.time(), target)
+        written = {}
+        for rel in dict.fromkeys(wanted):
+            previous = removed.get(rel)
+            at = time.time()
+            if previous is not None and at <= previous.at:
+                # The clock can repeat a tick. A later writer must have its own receipt.
+                at = math.nextafter(previous.at, math.inf)
+            new = Intent(at, target)
+            written[rel] = previous, new
+            removed[rel] = new
         _write(note, working_copy, removed)
-    return True
+    return written
+
+
+def rollback_removals(working_copy: Path, written: dict[str, tuple[Intent | None, Intent]]) -> None:
+    """Restore only the notes this failed operation still owns."""
+    note = _file(working_copy, create=False)
+    if note is None:
+        return
+    with _locked(note):
+        removed = _read(note, working_copy)
+        owned = {
+            rel: previous for rel, (previous, new) in written.items() if removed.get(rel) == new
+        }
+        if owned:
+            for rel, previous in owned.items():
+                if previous is None:
+                    del removed[rel]
+                else:
+                    removed[rel] = previous
+            _write(note, working_copy, removed)
 
 
 def withdraw(working_copy: Path | str, paths: Iterable[Path | str]) -> None:
@@ -266,7 +304,13 @@ def _all_synced(working_copy: Path, folder: str, synced: set[str]) -> bool:
         dirnames[:] = [d for d in dirnames if not exclusion(f"{here}/{d}")]
         for name in filenames:
             rel = f"{here}/{name}"
-            if not exclusion(rel) and rel.casefold() not in synced:
+            if exclusion(rel) or rel.casefold() in synced:
+                continue
+            path = Path(dirpath, name)
+            try:
+                if private_key(rel, path, path.stat().st_size) != PRIVATE_KEY:  # never synced
+                    return False
+            except OSError:  # a broken link, a file just gone
                 return False
     return True
 

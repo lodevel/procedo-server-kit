@@ -102,7 +102,7 @@ def api_store(base_url: str, tmp_path: Path, machine: str, **kwargs: Any) -> Api
     (project / "config").mkdir(parents=True, exist_ok=True)
     (project / "config" / "config.json").write_text(json.dumps({"project_id": PID}), "utf-8")
     bench, manager = server_target.token("bench"), server_target.token("manager")
-    kwargs.setdefault("credentials", lambda _identity: ("bench", bench))
+    kwargs.setdefault("credentials", server_target.lookup("bench", bench))
     kwargs.setdefault("manager", lambda: manager)
     return ApiStore(
         server_target.endpoint(base_url),
@@ -131,8 +131,23 @@ def storage(server, calls, tmp_path, monkeypatch) -> Storage:
     if server_target.external():
         days = server_target.info(base_url)["limits"]["retention_days"]
         monkeypatch.setattr(test_evidence_conformance, "RETENTION_DAYS", days)
+
+    def indexed(run_id: str) -> dict[str, tuple[Any, Any]]:
+        """The run's measurements as the server keeps them (E3), read by a store of its own beside
+        the interface: its calls unrecorded."""
+        probe = api_store(base_url, tmp_path, "0000a0ff")
+        try:
+            with probe.io.operation():
+                run = probe.io.call("getRun", "GET", ("projects", pid, "runs", run_id)).data
+        finally:
+            probe.close()
+        found = [m for phase in run.get("phases") or [] for m in phase.get("measurements") or []]
+        return {m["name"]: (m.get("value_num"), m.get("value_text")) for m in found}
+
     return Storage(
-        "api", lambda *, machine: _recording(api_store(base_url, tmp_path, machine), calls)
+        "api",
+        lambda *, machine: _recording(api_store(base_url, tmp_path, machine), calls),
+        indexed,
     )
 
 

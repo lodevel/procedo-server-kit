@@ -1,8 +1,7 @@
 """Each side's version of a test in conflict, as the conflict dialog's columns say it
 (docs/plans/test_release_design.md, slice 2): this PC's copy and the server's files, each told as
-``test_release.state`` tells a project's — ``v4``, ``Draft (from v4)``, ``Draft`` —, never by the
-number a ``test.json`` was stamped with. Read on the sync's worker, never on the GUI thread: the
-server's side is read on the server.
+``test_release.state`` tells a project's — ``v4``, ``Draft (from v4)``, ``Draft``. Read on the
+sync's worker, never on the GUI thread: the server's side is read on the server.
 
 The server's side is first read into a folder of its own laid out as a project (the test's
 documents, the ``functions/`` they may import, its releases: ``releases/<test_id>``, the id its

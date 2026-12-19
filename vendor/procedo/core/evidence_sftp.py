@@ -19,8 +19,12 @@ error translation live in :mod:`evidence_sftp_conn`; what is left here is the tr
   and an artifact, never for ``manifest.json``, whose replace is then refused.
 * **Cancellation is the one failure that is not an ``OSError``**: it raises
   ``EvidenceError("cancelled")``, checked between transfer blocks. Stopping an SFTP transfer
-  leaves the channel in step (each block is its own request), so the channel is kept and the
-  ``.part`` of a stopped upload is removed on it.
+  leaves the channel in step (a stopped download first reads what it had asked ahead for), so
+  the channel is kept and the ``.part`` of a stopped upload is removed on it.
+* **Requests travel together, never one round trip each**: a download asks for the next
+  :data:`READ_AHEAD` bytes at once (:class:`_ReadAhead`); an upload sends its writes without
+  waiting, and its last write waits for every answer, so a refused write fails the upload
+  (paramiko drops the answers of pipelined writes, a refusal included).
 
 ``PurePosixPath`` throughout, ``flavour = "posix"``. paramiko is reached only through
 :mod:`evidence_sftp_conn`, on the first connection, so this module imports without it. Qt-free.
@@ -49,7 +53,6 @@ from .evidence_sftp_conn import (
     HostKeys,
     KeyFiles,
     SftpEndpoint,
-    load_paramiko,
     status_reply,
     translate,
     wire_errors,
@@ -61,14 +64,11 @@ from .evidence_tree import ListedTree, OperationScope, ScopeLocal, enter_scope
 log = logging.getLogger(__name__)
 
 BLOCK = 1 << 16  # transfer block: the unit at which a transfer notices a cancel
+READ_AHEAD = 1 << 20  # bytes a download asks for at once: one round trip per MiB, not per block
 _UNLINK_ATTEMPTS = 5  # a .part the server still holds open for a moment
 _UNLINK_PAUSE_S = 0.02
 
 Fact = tuple[str, int, float]  # (kind, size, mtime): "dir" | "file" | "other"
-
-
-class _Cancelled(Exception):
-    """Internal: a transfer stopped between blocks because the scope was cancelled."""
 
 
 def _clean(exc: BaseException) -> Any:
@@ -100,8 +100,8 @@ class SftpTree(ListedTree):
     :class:`evidence_store.SignIn` also carrying the private key file to sign in with (the
     secret is then its passphrase) and the confirmed host key. ``key_files`` and ``host_keys``
     replace those two when given. All are injected, as FTPS's credential is: a tree reads no
-    settings. Building one without paramiko is refused
-    (:data:`evidence_sftp_conn.MISSING_PARAMIKO`)."""
+    settings. Its first connection without paramiko is refused
+    (:func:`evidence_sftp_conn.load_paramiko`): what is to be sent waits on this PC."""
 
     flavour = "posix"
 
@@ -114,7 +114,6 @@ class SftpTree(ListedTree):
         key_files: KeyFiles | None = None,
         pool: ChannelPool | None = None,
     ) -> None:
-        load_paramiko()  # refused here, in a sentence, rather than at the first read
         self.endpoint = endpoint
         self.root = endpoint.root
         self.identity = endpoint.identity
@@ -174,10 +173,6 @@ class SftpTree(ListedTree):
         scope = self._local.scope
         return scope is not None and scope.cancelled()
 
-    def _check_cancel(self) -> None:
-        if self._is_cancelled():
-            raise _Cancelled()
-
     def _cancelled(self, what: str) -> EvidenceError:
         return _clean(EvidenceError("cancelled", f"cancelled: {what}"))
 
@@ -208,7 +203,9 @@ class SftpTree(ListedTree):
                     raise self._fail(exc, folder) from exc
                 refusal = exc
         # Absent and "not a folder" both answer here (``ENOENT``, or a generic failure for a
-        # file): the parent says which, and a folder it lists is one the server REFUSED.
+        # file): the parent's FRESH listing says which (a folder removed since the cached one is
+        # absent), and a folder it lists is one the server REFUSED.
+        self._forget(folder.parent)
         fact = self._fact(folder)
         if fact is None or fact[0] != "dir":
             return None
@@ -284,22 +281,25 @@ class SftpTree(ListedTree):
             self._retr(path, dst.write, start=start)
 
     def _retr(self, path: PurePosixPath, write: Callable[[bytes], Any], *, start: int = 0) -> None:
-        """Read block by block from *start*, honouring the scope's cancel between blocks."""
+        """Read block by block from *start* (:class:`_ReadAhead`), each block written as it
+        arrives, honouring the scope's cancel between blocks. A stopped read first takes in
+        what it had asked ahead for, so the channel it keeps is in step."""
+        what = f"download of {self._path(path)}"
         with self._client() as sftp:
             try:
                 with sftp.open(self._path(path), "rb") as handle:
-                    if start:
-                        handle.seek(start)
-                    while True:
-                        self._check_cancel()
-                        block = handle.read(BLOCK)
+                    reader = _ReadAhead(handle, start)
+                    while not self._is_cancelled():
+                        block = reader.read()
                         if not block:
-                            break
+                            return
                         write(block)
-            except _Cancelled:
-                raise self._cancelled(f"download of {self._path(path)}") from None
+                    reader.settle()
             except wire_errors() as exc:
+                if self._is_cancelled():  # failed while settling: cancelled, the channel in doubt
+                    raise EvidenceError("cancelled", f"cancelled: {what}") from exc
                 raise self._absent_or_denied(exc, path) from exc
+        raise self._cancelled(what)
 
     def sha256(self, path: PurePosixPath) -> str:
         """The hash of the file, confirmed against the server's own size. SFTP has no standard
@@ -361,22 +361,28 @@ class SftpTree(ListedTree):
         temp = dst.with_name(f"{dst.name}.{tag}.part")
         self._ensure_parent(dst)
         digest = hashlib.sha256()
-        sent = 0
+        sent = held = 0
         cancelled = False
         with self._client() as sftp:
             try:
                 with sftp.open(self._path(temp), "wb") as handle:
                     handle.set_pipelined(True)
-                    while True:
+                    block = stream.read(BLOCK)
+                    while block:
                         if self._is_cancelled():
                             cancelled = True
                             break
-                        block = stream.read(BLOCK)
-                        if not block:
-                            break
+                        following = stream.read(BLOCK)
+                        if not following:
+                            # The last write waits for the answer to every write before it
+                            # (paramiko drops a pipelined write's answer, a refusal too).
+                            handle.set_pipelined(False)
                         handle.write(block)
                         digest.update(block)
                         sent += len(block)
+                        block = following
+                    if verify and not cancelled:
+                        held = int(handle.stat().st_size or 0)  # the server's own count
             except wire_errors() as exc:
                 failure = self._absent_or_denied(exc, temp)
                 if getattr(failure, "sftp_clean", False):  # a dead channel cannot clean up
@@ -386,17 +392,13 @@ class SftpTree(ListedTree):
         if cancelled:
             self._remove_leftover(temp)
             raise self._cancelled(f"upload of {self._path(dst)}")
-        if verify and not self._matches(temp, sent, expect):
-            self.unlink(temp, missing_ok=True)
+        if verify and not sent == held == expect:
+            self._remove_leftover(temp)
             raise EvidenceError("corrupt", f"{dst.name} does not match its source after the upload")
         self._replace(temp, dst)
         scope = self._local.scope
         if scope is not None:
             scope.uploaded[dst] = (sent, digest.hexdigest())
-
-    def _matches(self, temp: PurePosixPath, sent: int, expect: int) -> bool:
-        """The uploaded copy is the source's length, by the server's own count."""
-        return sent == expect and self.stat(temp)[0] == expect
 
     def _remove_leftover(self, temp: PurePosixPath) -> None:
         """Remove the ``.part`` a stopped or refused upload left, retried briefly (a server on
@@ -565,3 +567,52 @@ class SftpTree(ListedTree):
 
     def close(self) -> None:
         self.pool.close()
+
+
+class _ReadAhead:
+    """One open remote file read from an offset, a block at a time.
+
+    paramiko's ``read`` waits for each 32 KiB request's answer before sending the next. Once the
+    file proves longer than one block, its size is asked of the open handle and the next
+    :data:`READ_AHEAD` bytes are asked for at once (``SFTPFile.prefetch`` up to that offset):
+    the answers arrive in a stream while the blocks are read out one by one, never the whole
+    file in memory. The next window is asked for only when this one is read, so at most
+    :data:`READ_AHEAD` bytes are ever in flight, and paramiko's prefetch thread has finished
+    sending by then. Past the size the open file had, reading goes on request by request, as
+    a file that grows is read to its new end."""
+
+    def __init__(self, handle: Any, start: int) -> None:
+        self.handle = handle
+        self.pos = start
+        self.asked = start  # the read-ahead covers the bytes before this offset
+        self.size: int | None = None  # asked once the first block comes back full
+        self.blocks = 0
+        self.ended = False
+        if start:
+            handle.seek(start)
+
+    def read(self) -> bytes:
+        """The next block; ``b""`` at the end. A short block IS the end (paramiko's ``read``
+        fills the size asked unless the file ends), so the end costs no further request."""
+        if self.ended:
+            return b""
+        if self.blocks == 1:
+            self.size = int(self.handle.stat().st_size or 0)
+        if self.size is not None and self.asked <= self.pos < self.size:
+            self.asked = min(self.size, self.pos + READ_AHEAD)
+            self.handle.prefetch(self.asked)
+        want = min(BLOCK, self.asked - self.pos) if self.pos < self.asked else BLOCK
+        block = self.handle.read(want)
+        self.blocks += 1
+        self.pos += len(block)
+        self.ended = len(block) < want
+        return block
+
+    def settle(self) -> None:
+        """Take in the rest of the window asked for, the bytes dropped: a stopped read leaves no
+        request unanswered and no prefetch thread sending on the channel it hands back."""
+        while not self.ended and self.pos < self.asked:
+            want = min(BLOCK, self.asked - self.pos)
+            block = self.handle.read(want)
+            self.pos += len(block)
+            self.ended = len(block) < want

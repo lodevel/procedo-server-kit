@@ -6,7 +6,9 @@ share. Qt-free; every call that touches the share runs on the open's worker.
 * :func:`source_kind` — ``local`` or ``remote``, from the path RESOLVED first: a mapped drive,
   a junction, a symlink and a ``subst`` letter onto a share all classify as the share they are.
 * :func:`copy_of` / :func:`source_of` — the working copy of a share folder on this PC, and back;
-  the recent list and the window keep the share's path and name (:func:`shown_path`).
+  the recent list and the window keep the share's path and name (:func:`shown_path`); a
+  copy of a share or a server project is named after the project there (:func:`shown_name`;
+  :func:`name_of` from its record read already).
 * :func:`route` — which folder an open reads: the project itself, or its working copy (made
   first when there is none yet).
 * :class:`SyncLock` — the one process that syncs a working copy, Bench or Studio, a share's copy
@@ -98,16 +100,36 @@ def copy_of(source: Path | str) -> Path | None:
     return None
 
 
-def source_of(working_copy: Path | str) -> Path | None:
-    """The share folder *working_copy* is the copy of, ``None`` for any other folder (a
-    project on this PC, or a copy of a server project). A folder outside the working copies'
-    own folder is not one, and nothing in it is read."""
+def _origin_of_copy(working_copy: Path | str) -> project_origin.Origin | None:
+    """The origin record of the working copy *working_copy*, ``None`` for any other folder. A
+    folder outside the working copies' own folder is not one, and nothing in it is read."""
     if not paths.inside(working_copy, project_local_state.working_copies_root()):
         return None
     origin = project_origin.load(Path(working_copy))
     if origin is None or not project_origin.describes(origin, working_copy):
         return None
-    return share_of(origin)
+    return origin
+
+
+def source_of(working_copy: Path | str) -> Path | None:
+    """The share folder *working_copy* is the copy of, ``None`` for any other folder (a
+    project on this PC, or a copy of a server project)."""
+    return share_of(_origin_of_copy(working_copy))
+
+
+def shown_name(working_copy: Path | str) -> str:
+    """The name a person knows the project by: for a working copy, the project's folder on its
+    share or server (the copy's ``Name__1a2b3c4d`` is named after it,
+    ``project_local_state.working_copy_dir``), never the copy's; else the folder's own name.
+    Reads the copy's record: asked on the open's worker."""
+    return name_of(_origin_of_copy(working_copy), working_copy)
+
+
+def name_of(origin: project_origin.Origin | None, folder: Path | str) -> str:
+    """:func:`shown_name` of *folder* from its *origin* record, read already (``None``: no
+    working copy). Reads nothing."""
+    there = Path(origin.base).name if origin is not None else ""
+    return there or Path(folder).name  # a share's own root has no folder name
 
 
 def shown_path(path: Path | str) -> Path:

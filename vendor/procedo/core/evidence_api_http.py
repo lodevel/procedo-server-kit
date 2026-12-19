@@ -42,9 +42,11 @@ from .evidence_http import (
     ECHOED_KINDS,
     STATUS_KIND,
     ApiEndpoint,
+    _Answer,
     _Wire,
     envelope,
     error_details,
+    shown_info,
 )
 from .evidence_store import EvidenceError
 from .evidence_store_fs import os_error
@@ -85,6 +87,7 @@ class Answer:
 
     data: dict[str, Any]
     parts: dict[str, bytes]
+    hide: Callable[[str], str] = str  # the call's token taken out of a text shown or logged
 
 
 @dataclass(frozen=True)
@@ -186,8 +189,6 @@ class ApiWire:
             headers["Content-Type"] = "application/json"
             if len(data) > GZIP_OVER:
                 data, headers["Content-Encoding"] = gzip.compress(data), "gzip"
-        if token is not None:
-            headers["Authorization"] = f"Bearer {token}"
         try:
             answer = self.wire.request(
                 method,
@@ -195,7 +196,7 @@ class ApiWire:
                 body=data,
                 headers=headers,
                 allow=_REFUSALS,
-                authenticate=token is None,
+                token=token,
                 what=op,
             )
         except OSError as exc:
@@ -204,11 +205,14 @@ class ApiWire:
         if answer.headers.get("content-encoding", "").strip().lower() == "gzip":
             raw = _gunzip(raw, op)
         if answer.status >= 400:
-            raise _refusal(answer.status, raw, op, answer.headers)
+            raise _refusal(answer, raw, op)
         kind = answer.headers.get("content-type", "")
         if kind.lower().startswith("multipart/"):
-            return _mixed(raw, kind, op)
-        return Answer(_json_object(raw, op), {})
+            found = _mixed(raw, kind, op)
+            found.hide = answer.hide
+            return found
+        data = _json_object(raw, op)
+        return Answer(shown_info(data, answer.hide) if op == "getInfo" else data, {}, answer.hide)
 
     def upload(self, op: str, segments: tuple[str, ...], data: bytes) -> Answer:
         """One file's bytes as the whole body (B1, ``application/octet-stream``)."""
@@ -221,7 +225,7 @@ class ApiWire:
         except OSError as exc:
             raise os_error(exc) from exc
         if answer.status >= 400:
-            raise _refusal(answer.status, answer.body, op, answer.headers)
+            raise _refusal(answer, answer.body, op)
         return Answer(_json_object(answer.body, op), {})
 
     def download(
@@ -241,7 +245,7 @@ class ApiWire:
         except OSError as exc:
             raise os_error(exc) from exc
         if answer.status >= 400:
-            raise _refusal(answer.status, answer.body, op, answer.headers)
+            raise _refusal(answer, answer.body, op)
         return answer.status
 
 
@@ -391,21 +395,19 @@ def _json_object(data: bytes, op: str) -> dict[str, Any]:
     return found
 
 
-def _refusal(
-    status: int, body: bytes, op: str, headers: Mapping[str, str] | None = None
-) -> ApiError:
+def _refusal(answer: _Answer, body: bytes, op: str) -> ApiError:
     """The envelope (``web_api_spec.md`` §5): the server's sentence is what the user reads; an
     echoed kind the app knows wins, else the status decides (§5.1). The server's request id
     rides along, for the log line of the operation that failed."""
-    code, echoed, message, path = envelope(body)
-    kind = echoed if echoed in ECHOED_KINDS else STATUS_KIND.get(status, "denied")
-    said = message or f"the server answered {status}"
+    code, echoed, message, path = envelope(body, answer.hide)
+    kind = echoed if echoed in ECHOED_KINDS else STATUS_KIND.get(answer.status, "denied")
+    said = message or f"the server answered {answer.status}"
     where = f"{path}, {op}" if path else op
     return ApiError(
         kind,
         f"{said} ({where})",
-        status=status,
+        status=answer.status,
         code=code,
         details=error_details(body),
-        request_id=server_log.request_id(headers or {}),
+        request_id=server_log.request_id(answer.headers),
     )

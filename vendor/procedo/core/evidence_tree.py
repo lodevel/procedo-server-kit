@@ -84,8 +84,15 @@ from io import BytesIO, TextIOWrapper
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any, Protocol
 
+from .evidence_board import PARTS
 from .evidence_lock_holder import EvidenceLocked, holder_record
-from .evidence_store import EvidenceError, OpContext, guard_component, safe_component
+from .evidence_store import (
+    EvidenceError,
+    FolderMissing,
+    OpContext,
+    guard_component,
+    safe_component,
+)
 from .evidence_store_fs import os_error
 from .process_alive import pid_alive
 
@@ -170,11 +177,17 @@ def forget_listing(io: Any, folder: PurePath) -> None:
     """The open operation of *io* on this thread re-lists *folder* at its next look: what a
     caller needs before a check that must see the server as it is NOW, not as the listing
     that planned the operation saw it. Nothing without an open operation."""
+    scope = _open_scope(io)
+    if scope is not None:
+        scope.forget(folder)
+
+
+def _open_scope(io: Any) -> Any:
+    """The operation of *io* open on this thread, or None."""
     scope = getattr(getattr(io, "_local", None), "scope", None)
     if scope is None:  # the web tree keeps its operation on its wire
         scope = getattr(getattr(io, "wire", None), "scope", None)
-    if scope is not None:
-        scope.forget(folder)
+    return scope
 
 
 def tree_operation(io: Any, cancel: threading.Event | None = None) -> Any:
@@ -192,11 +205,20 @@ class ListedTree:
     and ``_fact(path)``, one entry's tuple from its parent's listing (``None`` when it
     is not there)."""
 
+    root: PurePath
     _entries: Callable[[PurePath], dict[str, tuple] | None]
     _fact: Callable[[PurePath], tuple | None]
+    root_lost: Callable[[], None] | None = None  # see :func:`lost`
+    root_answered: Any = None
 
     def list_names(self, folder: PurePath) -> list[str] | None:
-        found = self._entries(folder)
+        try:
+            found = self._entries(folder)
+        except OSError as exc:
+            lost(self, folder, exc)
+            raise
+        if found is None and self.root_lost is not None:
+            refuse_missing_root(self, folder)
         return None if found is None else list(found)
 
     def is_dir(self, path: PurePath) -> bool:
@@ -209,6 +231,45 @@ class ListedTree:
 
     def exists(self, path: PurePath) -> bool:
         return self._fact(path) is not None
+
+
+def refuse_missing_root(io: Any, folder: PurePath) -> None:
+    """The absent *folder* of a tree that holds a project's evidence (``root_lost``, set by its
+    store): refused (:func:`missing_root`) when the evidence folder itself is not there, so
+    nothing it holds reads as "no results". Every read of a board starts by listing the root or
+    ``parts``: an absent folder below them asks nothing more. Without ``parts`` the folder itself
+    is looked for once per request (``root_answered``: its cancel flag), however many tests it
+    reads."""
+    if folder != io.root:
+        if folder != io.root / PARTS:
+            return
+        scope = _open_scope(io)
+        request = scope.cancel if scope is not None else None
+        if request is not None and request is io.root_answered:
+            return
+        if io.is_dir(io.root):
+            io.root_answered = request
+            return
+    raise missing_root(io)
+
+
+def missing_root(io: Any) -> FolderMissing:
+    """What to raise once the evidence folder of *io* is found not to be there."""
+    missing = FolderMissing(io.root)
+    lost(io, io.root, missing)
+    return missing
+
+
+def lost(io: Any, folder: PurePath, why: OSError) -> None:
+    """The listing of *folder* failed: the store of *io* is to prove again that the evidence
+    folder is this project's (``SharedLayout.prove_again``), as another project's may be there
+    when it answers next. One folder of a board that refuses this login says nothing of it, nor
+    does a server that lists nothing at all (``has_mlsd``)."""
+    if io.root_lost is None or not getattr(io, "has_mlsd", True):
+        return
+    if folder in (io.root, io.root / PARTS) or not isinstance(why, PermissionError):
+        io.root_answered = None
+        io.root_lost()
 
 
 class TreeIO(Protocol):

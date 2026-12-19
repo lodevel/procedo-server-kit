@@ -19,8 +19,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-from collections.abc import Callable
-from contextlib import suppress
+import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path, PurePath
 from typing import Any
 
@@ -37,7 +38,14 @@ from .project_sync_plan import (
     NEW_NEW,
     Conflict,
 )
-from .project_sync_scan import local_now, local_path, server_now, server_stamp
+from .project_sync_scan import (
+    is_config,
+    local_now,
+    local_path,
+    outgoing,
+    server_now,
+    server_stamp,
+)
 from .project_sync_trash import move_aside
 
 log = logging.getLogger(__name__)
@@ -150,8 +158,9 @@ _BLOCK = 1 << 20
 def part_of(dst: Path, server: Stamp) -> Path:
     """The temp a streamed download of *server*'s version of *dst* fills: one name per
     version, so a cut transfer of it resumes on the next pass and another version of the
-    file never appends to it."""
-    key = hashlib.sha1(f"{server.size}:{server.mtime!r}:{server.version}".encode()).hexdigest()
+    file never appends to it. Beside a version, the date says nothing (:class:`Stamp`)."""
+    mtime = 0.0 if server.version else server.mtime
+    key = hashlib.sha1(f"{server.size}:{mtime!r}:{server.version}".encode()).hexdigest()
     return dst.with_name(f"{dst.name}.{key[:12]}.sync.part")
 
 
@@ -298,6 +307,22 @@ def upload(
     return SENT, None
 
 
+@contextmanager
+def checked(src: Path, rel: str) -> Iterator[Path]:
+    """The file to send for *rel*: *src* itself, and for a configuration a copy of the very bytes
+    that were checked (:func:`project_sync_scan.outgoing`), with the time of *src*."""
+    if not is_config(rel):
+        yield src
+        return
+    here = src.stat()
+    data = outgoing(rel, src.read_bytes())
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        copy = Path(folder) / src.name
+        copy.write_bytes(data)
+        os.utime(copy, ns=(here.st_atime_ns, here.st_mtime_ns))
+        yield copy
+
+
 def send(tree: TreeIO, src: Path, remote: PurePath, rel: str, origin: Origin, writer: str) -> None:
     """Put the working copy's file on the server and record the row both sides now give.
 
@@ -308,8 +333,9 @@ def send(tree: TreeIO, src: Path, remote: PurePath, rel: str, origin: Origin, wr
     ours (a share, which keeps the source's time) and it does not, the row is left as it was:
     the next pass meets the file changed on both sides and asks, or settles it when the bytes
     are the same."""
-    here = src.stat()
-    tree.put_file(src, remote, writer, verify=True)
+    with checked(src, rel) as file:
+        here = file.stat()
+        tree.put_file(file, remote, writer, verify=True)
     server = server_stamp(tree, remote)
     if server.size != here.st_size:
         raise EvidenceError("corrupt", f"{rel} arrived as {server.size} bytes of {here.st_size}")

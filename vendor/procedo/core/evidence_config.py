@@ -4,7 +4,7 @@ The entry is *structural*: every project carries one. ``ensure_spec`` gap-fills
 :func:`default_spec` on open — the shared layout in ``<project>\\evidence``, written
 as an ABSOLUTE path (owner 2026-10-23: copies of a project in different places share
 one folder) — and creates that folder (:func:`create_root`). There is one layout, so
-an entry names none (a ``layout`` key a config still carries is ignored); files a
+an entry names none; files a
 project holds in the old in-project results trees are left where they are.
 
 A config template may carry an entry so a project seeded from it inherits the team
@@ -29,9 +29,9 @@ from typing import Any
 
 from . import (  # noqa: F401  (backends register on import)
     evidence_db_backend,
-    evidence_http,
     evidence_legacy,
     evidence_remote_cache,
+    evidence_server_store,
     evidence_store_api,
     evidence_store_fs_shared,
     evidence_store_ftps,
@@ -42,15 +42,20 @@ from .evidence_owner import MARKER
 from .evidence_shared_layout import is_reserved
 from .evidence_store import (
     CAPABILITIES_PROBED,
+    NO_FOLDER,
     REGISTRY,
     EvidenceError,
+    OpContext,
     ParamSpec,
+    endpoint_identity,
     open_project_store,
+    unknown_params,
     within_folder,
 )
 from .evidence_trash import TRASH
 from .paths import inside_place, same_place, universal
 from .project_never_travels import EVIDENCE_DIRNAME
+from .web_address import normalize_base, proxy_problem
 
 log = logging.getLogger(__name__)
 
@@ -104,7 +109,12 @@ def read_spec(project_root: Path) -> dict[str, Any]:
     from .evidence_rename import recover
 
     recover(Path(project_root))
-    spec = load_config(project_root).get(SECTION)
+    return spec_in(load_config(project_root), project_root)
+
+
+def spec_in(cfg: dict[str, Any], project_root: Path) -> dict[str, Any]:
+    """:func:`read_spec` of the project *project_root*'s ``config.json`` read already, *cfg*."""
+    spec = cfg.get(SECTION)
     if not isinstance(spec, dict):
         return default_spec(project_root)
     return project_entry(spec)
@@ -132,16 +142,6 @@ def project_entry(spec: dict[str, Any]) -> dict[str, Any]:
             if p.this_pc:
                 params.pop(p.key, None)
     return entry
-
-
-def with_this_pc(entry: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
-    """*entry* (a project's) with this PC's own choices for its server as *source* (Settings ▸
-    Server's entry) has them: what a test of that server as this PC reaches it connects with."""
-    out = project_entry(entry)
-    for p in backend_params(str(out.get("backend", ""))):
-        if p.this_pc and param_value(source, p.key) not in (None, ""):
-            out = with_param(out, p.key, param_value(source, p.key))
-    return out
 
 
 def _home(project_root: Path) -> Path:
@@ -205,11 +205,16 @@ def _moved_with_the_project(
     folder's ``evidence`` carries this project's marker — the folder moved WITH the
     project, as a relocate would have re-pointed it. A copy elsewhere that shares one
     folder (the old one still there) and a share that is down are left alone."""
-    from .evidence_store_fs import _read_json, require_volume
+    from .evidence_store_fs import read_json_file, require_volume
 
     root = param_value(entry, "root") if entry.get("backend") == "filesystem" else None
     here = Path(str(param_value(default_spec(_home(project_root)), "root")))
-    if not root or not project_id or Path(str(root)).name.casefold() != EVIDENCE_DIRNAME:
+    if (
+        not root
+        or not project_id
+        or here == Path(str(root))
+        or Path(str(root)).name.casefold() != EVIDENCE_DIRNAME
+    ):
         return None
     try:
         require_volume(Path(str(root)))
@@ -217,23 +222,79 @@ def _moved_with_the_project(
             return None
     except OSError:
         return None
-    if _read_json(here / MARKER).get("project_id") != project_id:
+    if read_json_file(here / MARKER).get("project_id") != project_id:
         return None
     return with_param(entry, "root", str(here))
 
 
-def create_root(project_root: Path, spec: dict[str, Any], project_id: str) -> None:
+def create_root(
+    project_root: Path,
+    spec: dict[str, Any],
+    project_id: str,
+    ctx: OpContext | None = None,
+    *,
+    make: bool = True,
+) -> None:
     """Create the evidence folder ``spec`` names, now that it is CHOSEN — a new
     project, Apply in the project settings — and mark it as this project's
-    (``evidence_store_fs_shared.create_folder``). A write never creates it. A server's
-    base path is never created by Bench: nothing to do for one."""
-    if spec.get("backend") != "filesystem":
+    (``evidence_store_fs_shared.create_folder``). A write never creates it. On a server only
+    the project's own (:func:`is_in_server_project`, ``evidence_server_store.create_folder``):
+    any other base path there is the user's, never created by Bench, nothing to do for it.
+    *make*: as there."""
+    local = spec.get("backend") == "filesystem"
+    if not local and not is_in_server_project(spec, project_root):
         return
     store = open_project_store(spec, project_root=Path(project_root))
     try:
-        evidence_store_fs_shared.create_folder(store, project_id)
+        if local:
+            evidence_store_fs_shared.create_folder(store, project_id, make=make)
+        else:
+            evidence_server_store.create_folder(store, project_id, ctx, make=make)
     finally:
         store.close()
+
+
+def entry_applied(
+    project: Path, previous: dict | None
+) -> tuple[str, tuple[dict[str, Any], str, bool] | None]:
+    """OFF the GUI thread: Apply wrote the evidence entry: whether its folder is there, marked
+    as this project's. The in-project folder a changed entry leaves goes when Bench made it and
+    nothing was filed there (:func:`drop_unused_root`) — changed by place: the same folder
+    saved in its share's spelling is not left. ``(what went wrong, "" when nothing did; the
+    entry, the project's id and whether the entry changed, when its folder is not there)``: an
+    empty one is made (:func:`create_root`) only once the user said so."""
+    from .evidence_rename import recover
+    from .project_identity import read_project_id
+
+    try:
+        recover(project)
+        cfg = load_config(project)
+        applied = spec_in(cfg, project)
+        changed = previous is not None and not same_entry(applied, previous)
+        if not changed and applied.get("backend") != "filesystem":
+            return "", None  # its server is not asked at every Apply
+        project_id = read_project_id(project)
+        if not project_id:
+            # Never minted here: Apply copies the dialog's config copy over the live
+            # one, so an id minted now would be dropped by the next Apply. A project
+            # without one (its open could not take the config lock) gets both its id
+            # and its folder when it is next opened.
+            log.info(
+                "%s has no project_id yet: its evidence folder is made at the next open", project
+            )
+            return "", None
+        missing = None
+        try:
+            create_root(project, applied, project_id, make=False)
+        except EvidenceError as exc:
+            if exc.code != NO_FOLDER:
+                raise
+            missing = applied, project_id, changed
+        if changed:
+            drop_unused_root(project, previous, applied)
+    except (EvidenceError, OSError) as exc:  # config/ is written: said, never "not applied"
+        return str(exc), None
+    return "", missing
 
 
 def drop_unused_root(project_root: Path, spec: dict[str, Any], applied: dict[str, Any]) -> None:
@@ -268,14 +329,35 @@ def is_in_project(spec: dict[str, Any], project_root: Path) -> bool:
     return bool(root) and inside_place(str(root), project_root)
 
 
-def _holds_evidence(folder: Path) -> bool:
+def is_in_server_project(spec: dict[str, Any], project_root: Path) -> bool:
+    """:func:`is_in_project` for a project on a server of folders: whether this entry keeps the
+    evidence in the project's own ``evidence`` folder there (what New Project's "Same place as
+    the project" names), on the server and in the folder this working copy's record says.
+    Reads the record on this PC, never the server."""
+    from . import project_origin
+
+    origin = project_origin.load(Path(project_root))
+    if (
+        origin is None
+        or origin.backend != spec.get("backend")
+        or not param_value(spec, "base_path")  # the web server has no folder
+        or not project_origin.describes(origin, project_root)
+    ):
+        return False
+    project = origin.entry()
+    own = with_param(project, "base_path", f"{origin.base}/{EVIDENCE_DIRNAME}")
+    identity = endpoint_identity(spec)
+    return bool(identity) and identity == endpoint_identity(own)
+
+
+def _holds_evidence(folder: Path) -> bool | None:
     """A FILE in ``folder`` that is not the store's own bookkeeping at its top (the
     marker, the index…); what its evidence trash keeps counts, as it can still be
     restored, and so do the boards under ``parts/`` (reserved because it is no board,
     not because it is bookkeeping). A folder that cannot be listed counts as holding
-    some."""
+    some; None: it is not there."""
     if not folder.is_dir():
-        return False
+        return None
     denied: list[OSError] = []
     for dirpath, dirnames, filenames in os.walk(folder, onerror=denied.append):
         if Path(dirpath) == folder:
@@ -321,11 +403,16 @@ def accepts_template_entry(project_root: Path, current: dict[str, Any]) -> bool:
     """Whether the project is still free to choose its store (a template's entry, a
     change in the settings): its entry keeps the evidence in the project folder and
     nothing is filed there, nor in the old results folders. Anything else would hide
-    what the project has; it moves instead."""
+    what the project has; it moves instead. A folder that is not there was
+    made with the project's entry, then moved, renamed or deleted: what it holds is not known
+    (with no entry yet, it was never made)."""
     if not is_in_project(current, project_root):
         return False
     folder = Path(str(param_value(current, "root")))
-    return not _holds_evidence(folder) and not evidence_legacy.has_files(project_root)
+    holds = _holds_evidence(folder)
+    if holds is None:
+        holds = SECTION in load_config(project_root)
+    return not holds and not evidence_legacy.has_files(project_root)
 
 
 def template_entry(spec: dict[str, Any]) -> dict[str, Any]:
@@ -337,6 +424,30 @@ def template_entry(spec: dict[str, Any]) -> dict[str, Any]:
     entry = copy.deepcopy(spec)
     entry.pop("project_id", None)
     entry.pop(FILES_KEY, None)
+    return entry
+
+
+def template_entry_of(cfg: dict[str, Any], project_root: Path) -> dict[str, Any] | None:
+    """The entry *Save the open project as a template…* gives the template, from the project's
+    ``config.json`` read (*cfg*): :func:`template_entry` of its own, never this PC's settings
+    (:func:`project_entry`), with only the keys its backend takes (:func:`unknown_params`). None
+    when it has none, or keeps the evidence in the project's own folder — the working copy's
+    or, for a copy of a share's project, the share's (:func:`_home`) — or on its server: that
+    place is this project's alone,
+    and a project made from the template gets its own. Reads the project's record on this PC."""
+    spec = cfg.get(SECTION)
+    if not isinstance(spec, dict):
+        return None
+    own = {Path(project_root), _home(project_root)}
+    if any(is_in_project(spec, folder) for folder in own) or is_in_server_project(
+        spec, project_root
+    ):
+        return None
+    entry = template_entry(project_entry(spec))
+    params = entry.get("params")
+    if isinstance(params, dict):
+        unknown = set(unknown_params(entry))
+        entry["params"] = {k: v for k, v in params.items() if k not in unknown}
     return entry
 
 
@@ -356,25 +467,30 @@ def seed_spec(src_cfg: dict[str, Any], project_data: dict[str, Any], project_roo
 
 
 def apply_problem(
-    project_root: Path, shadow_root: Path, loaded: dict[str, Any] | None
+    project_root: Path,
+    shadow_root: Path,
+    loaded: dict[str, Any] | None,
+    live: dict[str, Any],
 ) -> str | None:
     """The refusal to commit a configuration dialog's staged entry (``None``: commit).
     ``loaded`` is the live entry when the dialog loaded. A live entry changed
     elsewhere meanwhile (a Move, another bench) is kept when the staged entry was
-    left alone — it is written into what is committed — and refused when both
-    changed; a changed staged entry must pass :func:`validate_spec` and, since it is
-    about to become a folder on this machine, :func:`uncreatable_root`."""
-    live, staged = read_spec(project_root), read_spec(shadow_root)
+    left alone — it is written into what is committed — or already is it (an earlier
+    Apply wrote it there), and refused when both changed; a changed staged entry must
+    pass :func:`validate_spec` and, since it is about to become a folder on this
+    machine, :func:`uncreatable_root`. *live*: the project's entry (:func:`read_spec`)."""
+    staged = read_spec(shadow_root)
     if loaded is not None and live != loaded:
-        if staged != loaded:
+        if staged not in (loaded, live):
             return (
                 "The evidence store was changed elsewhere while this dialog was open — "
                 "close it and reopen."
             )
-        try:
-            write_spec(shadow_root, live)  # an untouched staged entry never rolls the live one back
-        except EvidenceError as exc:
-            return str(exc)
+        if staged != live:
+            try:
+                write_spec(shadow_root, live)  # an untouched staged entry never rolls it back
+            except EvidenceError as exc:
+                return str(exc)
         return None
     problems = validate_spec(staged, project_root)
     if staged != live:
@@ -550,6 +666,12 @@ def _declared_problems(spec: dict[str, Any], backend: str) -> list[str]:
     return problems
 
 
+def _unknown_keys(spec: dict[str, Any], backend: str) -> list[str]:
+    """A key of ``params`` the backend neither declares nor reads (:func:`unknown_params`): refused,
+    never kept and ignored — every key written works or is refused."""
+    return [f"{key} is not a setting of {backend}" for key in unknown_params(spec)]
+
+
 def _filesystem_problems(spec: dict[str, Any], project_root: Path | None) -> list[str]:
     """A filesystem entry names an absolute folder that is neither the project folder
     itself nor inside its old results folders (a folder INSIDE the project is the
@@ -607,6 +729,21 @@ def uncreatable_root(spec: dict[str, Any]) -> list[str]:
     return []
 
 
+def _switches(spec: dict[str, Any]) -> tuple[bool, bool] | None:
+    """``(tls, insecure)`` as the store reads them (:func:`evidence_remote_cache.flag`), so "what
+    the tab refuses" and "what a built store does" never drift apart on the spelling of a switch;
+    None while one is neither ``on`` nor ``off`` (refused as a choice already)."""
+    params = spec.get("params")
+    params = params if isinstance(params, dict) else {}
+    try:
+        return (
+            evidence_remote_cache.flag(params, "tls", True),
+            evidence_remote_cache.flag(params, "insecure", False),
+        )
+    except EvidenceError:
+        return None
+
+
 def _ftps_problems(spec: dict[str, Any], project_root: Path | None) -> list[str]:
     """Server settings, not filesystem paths. A port is a number in range, and the two
     transport flags contradict each other in BOTH directions — refused here rather than at the first
@@ -615,19 +752,14 @@ def _ftps_problems(spec: dict[str, Any], project_root: Path | None) -> list[str]
     port = str(param_value(spec, "port") or "").strip() or "21"
     if not (port.isdigit() and 1 <= int(port) <= 65535):
         problems.append(f"Port: {port!r} is not a port number between 1 and 65535")
-    params = spec.get("params")
-    params = params if isinstance(params, dict) else {}
-    # The store's own reader, so "what the tab refuses" and "what a built store does"
-    # can never drift apart on the spelling of a flag.
-    tls = evidence_remote_cache.flag(params, "tls", True)
-    insecure = evidence_remote_cache.flag(params, "insecure", False)
-    if tls and insecure:
+    switches = _switches(spec)
+    if switches == (True, True):
         problems.append(
             "TLS and Plain FTP cannot both be on — turn TLS off to accept sending the "
             "password and all evidence in clear, or clear Plain FTP to keep the "
             "connection encrypted"
         )
-    elif not tls and not insecure:
+    elif switches == (False, False):
         problems.append(
             "TLS is off but Plain FTP is not asked for — plain FTP sends the password "
             "and all evidence in clear and must be chosen explicitly"
@@ -646,19 +778,14 @@ def _http_problems(spec: dict[str, Any], project_root: Path | None) -> list[str]
     bundle is readable belongs at Apply.
     """
     problems: list[str] = []
-    params = spec.get("params")
-    params = params if isinstance(params, dict) else {}
-    # The store's own readers, so "what the tab refuses" and "what a built store does"
-    # can never drift apart on the spelling of a flag or of an address.
-    tls = evidence_remote_cache.flag(params, "tls", True)
-    insecure = evidence_remote_cache.flag(params, "insecure", False)
-    if tls and insecure:
+    switches = _switches(spec)
+    if switches == (True, True):
         problems.append(
             "TLS and Plain HTTP cannot both be on — turn TLS off to accept sending the "
             "token and all evidence in clear, or clear Plain HTTP to keep the "
             "connection encrypted"
         )
-    elif not tls and not insecure:
+    elif switches == (False, False):
         problems.append(
             "TLS is off but Plain HTTP is not asked for — plain HTTP sends the token "
             "and all evidence in clear and must be chosen explicitly"
@@ -666,15 +793,18 @@ def _http_problems(spec: dict[str, Any], project_root: Path | None) -> list[str]
     raw = str(param_value(spec, "base_url") or "").strip()
     if raw:
         try:
-            scheme = evidence_http.normalize_base(raw).split(":", 1)[0]
+            scheme = normalize_base(raw).split(":", 1)[0]
         except EvidenceError as exc:
             problems.append(f"Server address: {exc}")
         else:
-            if scheme != ("http" if insecure else "https"):
+            if switches is not None and scheme != ("http" if switches[1] else "https"):
                 problems.append(
                     f"Server address: {raw} is {scheme}:// — an https address is required "
                     "unless Plain HTTP is chosen"
                 )
+    proxy = proxy_problem(str(param_value(spec, "proxy") or ""))
+    if proxy:
+        problems.append(f"Proxy: {proxy}")
     timeout = str(param_value(spec, "timeout") or "").strip()
     if timeout and not (timeout.replace(".", "", 1).isdigit() and float(timeout) > 0):
         problems.append(f"Timeout (s): {timeout!r} is not a number of seconds")
@@ -682,21 +812,28 @@ def _http_problems(spec: dict[str, Any], project_root: Path | None) -> list[str]
 
 
 def _postgres_problems(spec: dict[str, Any], project_root: Path | None) -> list[str]:
-    """A port is a number in range; the host and the database are required (declared). The
-    login is this PC's, on Settings ▸ Database, never the entry's."""
-    port = str(param_value(spec, "port") or "").strip() or "5432"
+    """A port is a number in range; the host is required (declared; a database left out is the
+    declared default, which the connection uses too). The login is this PC's, on
+    Settings ▸ Database, never the entry's."""
+    port = str(param_value(spec, "port") or "").strip() or evidence_db_backend.DEFAULT_PORT
     if not (port.isdigit() and 1 <= int(port) <= 65535):
         return [f"Port: {port!r} is not a port number between 1 and 65535"]
     return []
 
 
 def _sftp_problems(spec: dict[str, Any], project_root: Path | None) -> list[str]:
-    """A port is a number in range; the rest of an SFTP server is its key and sign-in, which
-    are this PC's, never the entry's."""
+    """A port is a number in range, and so is a wait (``timeout_s``, seconds); the rest of an
+    SFTP server is its key and sign-in, which are this PC's, never the entry's."""
+    problems = []
     port = str(param_value(spec, "port") or "").strip() or "22"
     if not (port.isdigit() and 1 <= int(port) <= 65535):
-        return [f"Port: {port!r} is not a port number between 1 and 65535"]
-    return []
+        problems.append(f"Port: {port!r} is not a port number between 1 and 65535")
+    params = spec.get("params")
+    try:
+        evidence_store_sftp.timeout_of(params if isinstance(params, dict) else {})
+    except EvidenceError as exc:
+        problems.append(str(exc))
+    return problems
 
 
 #: Backend id -> its own rules. A backend with none gets the declared checks alone.
@@ -727,5 +864,5 @@ def validate_spec(spec: dict[str, Any], project_root: Path | None = None) -> lis
         # until everything it needs exists (what FTPS carried until slice 5a-3).
         return [f"the {backend.upper()} backend is not configurable yet"]
     rules = _BACKEND_RULES.get(backend)
-    problems = _declared_problems(spec, backend)
+    problems = _declared_problems(spec, backend) + _unknown_keys(spec, backend)
     return problems + (rules(spec, project_root) if rules is not None else [])

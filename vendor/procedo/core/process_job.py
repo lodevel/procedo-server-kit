@@ -21,6 +21,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping
+from typing import IO, Any
 
 _WINDOWS = os.name == "nt"
 
@@ -105,6 +106,8 @@ class ProcessJob:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._stopped = False
+        #: Whether :meth:`publish` committed: what the work made is kept, a later stop or not.
+        self.published = False
         self._groups: list[int] = []  # POSIX: one process group per process started
         self._handle = None
         if _WINDOWS:
@@ -134,6 +137,7 @@ class ProcessJob:
         timeout: float,
         env: Mapping[str, str] | None = None,
         encoding: str | None = None,
+        errors: str | None = None,
     ) -> subprocess.CompletedProcess:
         """``subprocess.run(cmd, capture_output=True, text=True)``, inside this job.
 
@@ -141,24 +145,15 @@ class ProcessJob:
             Stopped: the job is stopped, or was stopped while *cmd* ran.
             subprocess.TimeoutExpired: past *timeout*; the job was stopped first.
         """
-        with self._lock:  # a stop() waits until the new process is in the job
-            if self._stopped:
-                raise Stopped(f"stopped before {cmd[0]} started")
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                cwd=cwd,
-                env=env,
-                encoding=encoding,
-                **(
-                    {"creationflags": _CREATE_SUSPENDED | _CREATE_NO_WINDOW}
-                    if _WINDOWS
-                    else {"start_new_session": True}
-                ),
-            )
-            self._adopt(proc)
+        proc = self._popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=cwd,
+            env=env,
+            encoding=encoding,
+            errors=errors,
+        )
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -168,6 +163,58 @@ class ProcessJob:
         if self._stopped:
             raise Stopped(f"stopped while {cmd[0]} ran")
         return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+    def start(
+        self,
+        cmd: list[str],
+        *,
+        cwd: str | None = None,
+        env: Mapping[str, str] | None = None,
+        output: IO[bytes] | None = None,
+    ) -> subprocess.Popen:
+        """*cmd* started inside this job (in *cwd*, with the environment *env*: this process's
+        by default), its output and its errors one text stream read line by line as it comes
+        (``proc.stdout``: a build's log; a byte the locale cannot decode reads as a
+        replacement character, never an error that ends the reading). The caller reads it to
+        its end, then waits for the process; :meth:`stop` ends the stream with every process of
+        the job. With *output* (a file open for writing), both go into that file instead, as
+        they come, and the caller only waits for the process: a package's program, whose
+        output nobody reads while it runs (:mod:`package_run`).
+
+        Raises:
+            Stopped: the job is stopped.
+        """
+        if output is not None:
+            return self._popen(cmd, stdout=output, stderr=subprocess.STDOUT, cwd=cwd, env=env)
+        return self._popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=1,
+            cwd=cwd,
+            env=env,
+            errors="replace",
+        )
+
+    def _popen(self, cmd: list[str], **popen: Any) -> subprocess.Popen:
+        """``subprocess.Popen(cmd, text=True, **popen)``, in this job before it runs. It reads
+        nothing: its input is empty, never this process's (which may be another's pipe)."""
+        with self._lock:  # a stop() waits until the new process is in the job
+            if self._stopped:
+                raise Stopped(f"stopped before {cmd[0]} started")
+            proc = subprocess.Popen(
+                cmd,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                **popen,
+                **(
+                    {"creationflags": _CREATE_SUSPENDED | _CREATE_NO_WINDOW}
+                    if _WINDOWS
+                    else {"start_new_session": True}
+                ),
+            )
+            self._adopt(proc)
+        return proc
 
     def check_stopped(self) -> None:
         """Refuse publication after cancellation, even when the last process has ended."""
@@ -181,6 +228,7 @@ class ProcessJob:
             if self._stopped:
                 raise Stopped("the setup was stopped")
             callback()
+            self.published = True
 
     def _adopt(self, proc: subprocess.Popen) -> None:
         """Into the job BEFORE it runs: started suspended, so nothing it starts escapes."""

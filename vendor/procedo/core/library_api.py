@@ -9,8 +9,10 @@ what arrived checked against the declared hash), a publish starts from
 :func:`library_client.to_publish` and a version the server holds already is refused whatever it
 holds (``already`` included), as on a tree.
 
-``contains_code`` is this client's word (contract question P29): a capability, wizard, tool or
-package always holds code, and any item holding Python (a ``.py`` file, a wheel) does too. Only a
+``contains_code`` is this client's word (contract question P29): a capability, wizard, tool,
+report tool or package always holds code, and any item holding Python (a ``.py`` file, a wheel)
+or a report tool (a configuration's ``templates/report_tools/``: its program may be an ``.exe``)
+does too. Only a
 login with the publisher role publishes one, and :func:`code_refused` tells the window which items
 a login without it cannot send, before it tries.
 
@@ -34,9 +36,11 @@ from .project_store import pack, unpack, version_of
 
 ITEM_FORMAT = 1
 #: The kinds that always hold code a PC would run (contract question P29).
-ALWAYS_CODE = frozenset({"capability", "wizard", "tool", "package"})
+ALWAYS_CODE = frozenset({"capability", "wizard", "tool", "package", library_entry.REPORT_TOOL})
 #: What makes a file Python a PC would run.
 _CODE_SUFFIXES = (".py", ".pyw", ".pyz", ".whl")
+#: Where a configuration carries report tools: programs, whatever their files are named.
+_TOOLS_IN_A_CONFIG = f"templates/{KINDS[library_entry.REPORT_TOOL].subpath}/"
 #: The owner of the library's large files (B1, B2).
 OWNER = "library"
 #: The role that publishes an item holding code (``data_format.md`` §5.3).
@@ -46,8 +50,12 @@ CODE_NEEDS_PUBLISHER = "Publishing code needs a login with the publisher role."
 
 
 def holds_code(kind: str, names: list[str]) -> bool:
-    """Whether an item of *kind* with files *names* holds Python a PC would run."""
-    return kind in ALWAYS_CODE or any(n.lower().endswith(_CODE_SUFFIXES) for n in names)
+    """Whether an item of *kind* with files *names* holds code a PC would run: Python, or a
+    report tool."""
+    return kind in ALWAYS_CODE or any(
+        n.lower().endswith(_CODE_SUFFIXES) or n.lower().startswith(_TOOLS_IN_A_CONFIG)
+        for n in names
+    )
 
 
 def _paths(root: Path) -> list[Path]:
@@ -68,17 +76,20 @@ def _files(kind: str, entry: Entry) -> dict[str, bytes]:
     return files
 
 
-def code_refused(library: object, entries: list[Entry], ctx: OpContext | None = None) -> set[str]:
-    """The refs of this PC's *entries* that *library*'s login may not publish: the ones holding
-    code, when the login lacks the publisher role (``data_format.md`` §5.3). A server of folders
-    has no roles: none. Reads the server's ``/info`` and this PC's folders: on a worker."""
+def code_refused(
+    library: object, entries: list[Entry], ctx: OpContext | None = None
+) -> set[tuple[str, str]]:
+    """The kind and ref of each of this PC's *entries* that *library*'s login may not publish (an
+    HTML template and a report tool may share one ``id@version``): the ones holding code, when
+    the login lacks the publisher role (``data_format.md`` §5.3). A server of folders has no
+    roles: none. Reads the server's ``/info`` and this PC's folders: on a worker."""
     if not isinstance(library, ApiLibrary):
         return set()
     with library.session.operation(ctx):
         if PUBLISHER in library.session.roles():
             return set()
     return {
-        e.ref
+        (e.kind, e.ref)
         for e in entries
         if e.root is not None
         and holds_code(e.kind, [p.relative_to(e.root).as_posix() for p in _paths(e.root)])
@@ -93,8 +104,16 @@ class ApiLibrary:
         self.blobs = ApiBlobs(session, Path(cache_dir) / "blobs")
 
     def list(self, kind: str, ctx: OpContext | None = None) -> list[Entry]:
+        """L1; a kind of :data:`library_client.NEWER_KINDS` a server older than it refuses (``400``,
+        an unknown kind): :class:`library_client.KindNotOffered`."""
         with self.session.operation(ctx):
-            items = self.session.call("listLibrary", "GET", "library", query={"kind": kind}).data
+            try:
+                answer = self.session.call("listLibrary", "GET", "library", query={"kind": kind})
+            except ApiError as exc:
+                if exc.status == 400 and kind in library_client.NEWER_KINDS:
+                    raise library_client.KindNotOffered(kind) from exc
+                raise
+            items = answer.data
         return sorted(
             (
                 Entry(kind, str(i["id"]), str(i["version"]), str(i["content_sha256"]),

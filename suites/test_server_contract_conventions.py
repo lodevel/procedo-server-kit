@@ -570,6 +570,24 @@ def test_the_twin_is_read_whole_and_every_answer_is_checked_against_it(twin):
                 )
 
 
+#: Each top-level object's one ``format_version`` (§2.8).
+FORMAT_VERSIONS = {
+    "Run": 2, "Artifact": 2, "Board": 2, "BoardResults": 2, "Project": 1, "Test": 1,
+    "Release": 1, "Annotation": 1, "Bench": 1, "Storage": 1, "LibraryItem": 1,
+}  # fmt: skip
+
+
+def test_the_twin_holds_each_object_to_its_one_format_version(twin):
+    """The twin's schemas say what §2.8 says: each top-level object has one ``format_version``
+    (2 for a Run, an Artifact, a Board and BoardResults; 1 for the others), and any other is no
+    such object (a server built from them refuses it, as the contract does)."""
+    for name, known in FORMAT_VERSIONS.items():
+        schema = twin.ref(f"#/components/schemas/{name}")
+        for sent in (1, 2, 3):
+            found = [e for e in twin.errors({"format_version": sent}, schema) if "format_version" in e]
+            assert bool(found) is (sent != known), (name, sent, found)
+
+
 @pytest.mark.offer_aware
 @pytest.mark.rule(
     "9.twin-schemas", "2.7.time-format", "3.1.no-absolute-url", "3.2.x-request-id", "3.2.date",
@@ -623,7 +641,8 @@ def test_a_call_the_server_does_not_take_is_unsupported_never_not_found(api, hel
 @pytest.mark.rule("2.2.unknown-fields-kept")
 def test_a_field_the_server_does_not_know_is_kept(api, store):
     """In a project, a file, a run, its phases and measurements, a draft, an annotation entry
-    (E7), a report (E10, E9); a board entry (E15) when the server offers it."""
+    (E7), a report (E10, E9); a board entry (E15) when the server offers it. A run's ``lot`` is
+    such a field too: no field of the Run (the lot is the board's, 5.11)."""
     note = {"x_kit_note": "kept as sent", "x_kit_nested": {"b": [1, "two"], "a": {"c": True}}}
     pid, tid = server_target.fresh_id(), str(uuid.uuid4())
     body = project_body(pid, tid) | note
@@ -636,7 +655,7 @@ def test_a_field_the_server_does_not_know_is_kept(api, store):
 
     measurement = {"name": "V", "ord": 1, "value_num": 1.5} | note
     phase = {"ord": 1, "name": "Step 1", "attempt": 1, "measurements": [measurement]} | note
-    run = run_body(tid, phases=[phase]) | note
+    run = run_body(tid, phases=[phase]) | note | {"lot": "L-RUN"}
     ok(api.call("POST", f"projects/{pid}/runs", json_body=run))
     entry = {"entry_id": str(uuid.uuid4()), "kind": "comment", "key": "test", "text": "hi",
              "replaces": None, "by": "kit", "machine_id": MACHINE, "saved_at": now()} | note  # fmt: skip
@@ -644,6 +663,7 @@ def test_a_field_the_server_does_not_know_is_kept(api, store):
                 json_body={"entries": [entry]}))  # fmt: skip
     got = ok(api.call("GET", f"projects/{pid}/runs/{run['run_id']}"))
     assert {k: got.get(k) for k in note} == note, got
+    assert got.get("lot") == "L-RUN", got
     assert {k: got["phases"][0].get(k) for k in note} == note, got["phases"]
     assert {k: got["phases"][0]["measurements"][0].get(k) for k in note} == note
     [read_entry] = got["annotation"]["entries"]
@@ -956,7 +976,8 @@ def test_a_filter_with_a_blank_around_it_matches_nothing_and_is_not_refused(api,
     """E4's and E8's filters; E2's when the server offers it."""
     pid = held.pid
     boards = ok(api.call("GET", f"projects/{pid}/boards", query="part_number=PN-1"))["boards"]
-    assert [b["serial"] for b in boards] == ["SN-1"], boards
+    # SN-1 among others: cases writing runs (SN-plain, SN-replay…) add their boards here.
+    assert "SN-1" in [b["serial"] for b in boards], boards
     assert (
         ok(api.call("GET", f"projects/{pid}/boards", query="part_number=%20PN-1"))["boards"] == []
     )
@@ -979,7 +1000,7 @@ def test_a_filter_with_a_blank_around_it_matches_nothing_and_is_not_refused(api,
 
 
 @pytest.mark.rule("2.8.format-version-400", "4.4.details", "4.3.400-invalid")
-@pytest.mark.parametrize("case", ["E1-3", "E1-0", "P11-2", "E10-3", "L3-2"])
+@pytest.mark.parametrize("case", ["E1-3", "E1-1", "E1-0", "P11-2", "E10-3", "E10-1", "L3-2"])
 def test_a_format_version_the_object_does_not_have_is_refused_with_the_known_one(api, store, case):
     pid, tid = server_target.fresh_id(), str(uuid.uuid4())
     what, sent = case.split("-")
@@ -1447,10 +1468,12 @@ def test_a_name_holding_slash_hash_plus_and_blanks_reaches_the_server_as_one_nam
 
 @pytest.mark.rule("3.3.info-token-expires")
 def test_the_tokens_expiry_when_given_is_a_time_to_come(api):
-    """A SHOULD: absent, the kit warns; given, it is a UTC time, later than now."""
+    """A SHOULD: absent from your server, the kit warns; given, it is a UTC time, later than now.
+    The reference server's tokens never stop working, so it gives none, and no warning."""
     user = ok(api.call("GET", "info"))["user"]
     if "token_expires" not in user:
-        warnings.warn("/info gives no user.token_expires (a SHOULD, §3.3)", stacklevel=1)
+        if server_target.external():
+            warnings.warn("/info gives no user.token_expires (a SHOULD, §3.3)", stacklevel=1)
         return
     value = user["token_expires"]
     assert TIME.fullmatch(value), value

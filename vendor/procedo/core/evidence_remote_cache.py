@@ -45,7 +45,7 @@ from .evidence_store import (
     OpContext,
     guard_component,
 )
-from .evidence_store_fs import _read_json, os_error
+from .evidence_store_fs import os_error, read_json_file
 from .evidence_tree import safe_relative
 from .paths import rmtree
 
@@ -62,15 +62,192 @@ _LOOKED: set[str] = set()
 _LOOKED_LOCK = threading.Lock()
 
 
+#: The cache holds at most this many bytes (owner 2026-11-26: 200 MB, runs' pictures are stored
+#: compressed), as its walks measure it (:class:`_Walks`): beyond, the run entries used longest
+#: ago go first (:func:`prune`), down to :data:`LOW_WATER` of it.
+CEILING = 200 * 1024 * 1024
+LOW_WATER = 0.9
+
+#: The mark of a run entry that holds what this PC keeps of a run beside a store that keeps none
+#: here (:mod:`run_pictures`: a share's pictures); a server store's entry holds the whole run.
+PICTURES_MARK = ".pictures"
+
+#: The run entries a view or a report uses now, with how many use each (:func:`hold`): never
+#: pruned until each lets go (:func:`release`).
+_HELD: dict[str, int] = {}
+_HELD_LOCK = threading.Lock()
+
+
 def default_cache_dir() -> Path:
     """The per-machine materialization cache, beside the outbox."""
     return app_identity.local_data_dir() / "evidence_cache"
 
 
+def run_entry(
+    cache_dir: Path, identity: str, project_id: str, board: str, test_id: str, run_id: str
+) -> Path:
+    """A run's entry in the cache, whichever store keeps it there: keyed by the store's identity
+    (hashed, an endpoint is not a folder name), the project, the board's folders (two boards
+    sharing a serial never share one), the test's id and the run's."""
+    endpoint = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    project = Path(cache_dir) / endpoint / guard_component(project_id[:8])
+    test = project.joinpath(*_board_folders(board)) / guard_component(test_id)
+    return test / guard_component(run_id)
+
+
+def hold(entry: Path) -> None:
+    """A run's page or a report uses the run entry *entry* (its files are shown, or read): never
+    pruned until it lets go (:func:`release`). In memory only: the screen's thread may call it."""
+    with _HELD_LOCK:
+        _HELD[str(entry)] = _HELD.get(str(entry), 0) + 1
+
+
+def release(entry: Path | None) -> None:
+    """What :func:`hold` held of *entry* goes (the page shows another run, its window closed, the
+    report is written)."""
+    if entry is None:
+        return
+    with _HELD_LOCK:
+        left = _HELD.get(str(entry), 0) - 1
+        if left > 0:
+            _HELD[str(entry)] = left
+        else:
+            _HELD.pop(str(entry), None)
+
+
+def used(entry: Path) -> None:
+    """The run entry *entry* of this PC's cache was handed out or read: it is now the one used
+    last, the one a prune removes last. Any other folder is left alone (a share's is never
+    touched)."""
+    if not entry.is_relative_to(default_cache_dir()):
+        return
+    try:
+        os.utime(entry)
+    except OSError:
+        pass  # pruned meanwhile, or not fetched yet: nothing to keep
+
+
+class _Walks:
+    """The walks of this PC's cache that keep it under :data:`CEILING`: the walk is the only truth
+    (it measures the disk); between walks only a rough tally of the bytes written is kept, to know
+    when to walk again. The session's first write, and the tally passing a step (5 % of the
+    ceiling), start one walk on a thread of its own — one at a time, one more queued at most —
+    never under a lock a write takes: a write never waits for a walk."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._walked = False  # a walk ran (or runs) this session
+        self._since = 0  # bytes written since the last walk began, roughly
+        self._running = False
+        self._queued = False
+
+    def written(self, size: int) -> None:
+        """*size* bytes were written in this PC's cache (a run fetched, a picture kept): a walk
+        starts when one is due."""
+        with self._lock:
+            self._since += size
+            if self._walked and self._since < CEILING // 20:
+                return
+            self._walked, self._since = True, 0
+            if self._running:
+                self._queued = True
+                return
+            self._running = True
+        # its own thread: the cache's upkeep, not the work of the action whose write called it
+        # (tests/untracked_threads.txt)
+        threading.Thread(target=self._walk, name="evidence-cache-walk", daemon=True).start()
+
+    def _walk(self) -> None:
+        """Measure the cache and, over the ceiling, prune it down to :data:`LOW_WATER` of it;
+        once more when a walk was asked meanwhile."""
+        again = True
+        while again:
+            try:
+                prune(default_cache_dir(), int(CEILING * LOW_WATER), over=CEILING)
+            except OSError as exc:  # a folder gone while listed: the next walk measures again
+                log.info("This PC's evidence cache was not walked: %s", exc)
+            finally:
+                with self._lock:
+                    again, self._queued = self._queued, False
+                    self._running = again
+
+
+CACHE = _Walks()
+
+
+def written(path: Path, size: int) -> None:
+    """*size* bytes written in this PC's cache at *path* (:data:`CACHE`); a cache elsewhere (a
+    store given a cache folder of its own) is not this PC's ceiling."""
+    if path.is_relative_to(default_cache_dir()):
+        CACHE.written(size)
+
+
+def prune(cache_dir: Path, ceiling: int = CEILING, over: int | None = None) -> int:
+    """Bring the cache under *ceiling* bytes — only once it holds more than *over*, when given:
+    the run entries used longest ago go first (a folder's time: when its run was fetched, or last
+    handed out or read, :func:`used`), never one in use (:func:`hold`). Every store's entries
+    count, an artifact's file too, which is never removed (an artifact is fetched again whenever
+    it changed). Whether an entry is in use is asked when it is removed (:func:`_set_aside`).
+    Returns the bytes left. Walks the whole cache: on a worker, never the screen's thread."""
+    entries: list[tuple[float, int, str]] = []
+    total = 0
+    for folder, subfolders, files in os.walk(cache_dir):
+        size = sum(_size(Path(folder) / name) for name in files)
+        if {MANIFEST, RESULT_FILE, PICTURES_MARK} & set(files):
+            # one run: its files and its copy's folders together (the folder listed once)
+            size += sum(_bytes_in(os.path.join(folder, sub)) for sub in subfolders)
+            subfolders[:] = []
+            try:
+                when = os.stat(folder).st_mtime
+            except OSError:  # gone while listed (a fetch's staging folder renamed into place)
+                continue
+            entries.append((when, size, folder))
+        total += size
+    if over is not None and total <= over:
+        return total
+    for _when, size, folder in sorted(entries):
+        if total <= ceiling:
+            break
+        if _set_aside(Path(folder)):
+            total -= size
+    return total
+
+
+def _set_aside(entry: Path) -> bool:
+    """*entry* removed unless it is in use (:func:`hold`): renamed aside under the lock hold
+    takes — a page holding it a moment later finds it whole or gone, never going — then removed
+    outside it. False when in use, or not moved (removed already, a file held open)."""
+    aside = entry.with_name(f".{entry.name}.pruned.{os.getpid()}.{secrets.token_hex(4)}")
+    with _HELD_LOCK:
+        if str(entry) in _HELD:
+            return False
+        try:
+            entry.rename(aside)
+        except OSError:
+            return False
+    rmtree(aside, ignore_errors=True)
+    return True
+
+
+def _bytes_in(folder: str) -> int:
+    return sum(
+        _size(Path(where) / name) for where, _subfolders, files in os.walk(folder) for name in files
+    )
+
+
+def _size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:  # removed meanwhile: it counts for nothing
+        return 0
+
+
 def record_missing(run_id: str, local: Path, missing: dict[str, str]) -> None:
     """Name what a materialized run's entry lacks, else mark it complete — in that order, so
     a reader never finds an entry to look again into without its record. Every server
-    store's materialization ends with it (this module's, the database's, the API's)."""
+    store's materialization ends with it (this module's, the database's, the API's): a write in
+    this PC's cache (:func:`written`, a rough size: the walk measures)."""
+    written(local, _bytes_in(str(local)))
     if missing:
         log.warning("Run %s is shown without %s", run_id, missing)
         atomic_write.write_json(local / MISSING, missing)
@@ -98,13 +275,26 @@ def looked(local: Path) -> None:
         _LOOKED.add(str(local))
 
 
+#: A switch's two values: a declared ``choice:on|off`` param is text, never a JSON boolean.
+ON, OFF = "on", "off"
+
+
 def flag(params: dict[str, Any], key: str, default: bool) -> bool:
-    """A declared ``choice:on|off`` param as a bool — read the same way when the store
-    is built and when the entry is validated, so the two can never disagree."""
+    """A declared ``choice:on|off`` param as a bool: ``"on"`` or ``"off"``, *default* when it is
+    left out or empty — read the same way when the store is built and when the entry is
+    validated, so the two can never disagree. ``EvidenceError("invalid")`` for any other value,
+    a JSON ``true`` included."""
     raw = params.get(key)
     if raw is None or raw == "":
         return default
-    return str(raw).strip().lower() in ("1", "on", "true", "yes")
+    if raw not in (ON, OFF):
+        raise EvidenceError("invalid", f"{key} must be {ON} or {OFF}, not {raw!r}")
+    return raw == ON
+
+
+def switch(on: bool) -> str:
+    """A switch as an entry or a record writes it (:func:`flag` reads it back)."""
+    return ON if on else OFF
 
 
 #: The contract's "one cached parent listing for the duration of a single store
@@ -262,10 +452,13 @@ class RemoteCachedStore(SharedLayout):
                 raise EvidenceError("not_found", f"no current run for {key.board}/{key.test_id}")
             run_id = current["run_id"]
         remote = test_dir / "runs" / guard_component(run_id)
-        local = (
-            self._cache_root(key.project_id).joinpath(*_board_folders(key.board))
-            / guard_component(key.test_id or "")
-            / guard_component(run_id)
+        local = run_entry(
+            self.cache_dir,
+            self.io.identity,
+            key.project_id,
+            key.board,
+            key.test_id or "",
+            run_id,
         )
         if not (local / CACHE_MARK).is_file():
             if local.is_dir():
@@ -322,9 +515,9 @@ class RemoteCachedStore(SharedLayout):
         Into the entry itself, never a fresh copy: a reader may hold it, and a file in it
         is never rewritten, only added (another reader's retry may place the same verified
         bytes first)."""
-        recorded = _read_json(local / MISSING)
+        recorded = read_json_file(local / MISSING)
         missing, again = {}, False
-        for entry in _read_json(local / MANIFEST).get("files", []):
+        for entry in read_json_file(local / MANIFEST).get("files", []):
             name = str(entry.get("name", ""))
             why = recorded.get(name, "")
             if why and look_again(local, why):
@@ -375,14 +568,20 @@ class RemoteCachedStore(SharedLayout):
     def _record_missing(remote: PurePosixPath, local: Path, missing: dict[str, str]) -> None:
         record_missing(remote.name, local, missing)
 
+    def cached_folder(self, key: EvidenceKey) -> Path:
+        """This PC's copy of the folder *key* names, whether the store answers or not."""
+        folder = self._cache_root(key.project_id).joinpath(*_board_folders(key.board or "_project"))
+        return folder / key.kind
+
     def _artifact_cached(self, key: EvidenceKey) -> Path:
         """An artifact is overwritten by name (a draft on every save), so its cache
         entry — and each sidecar's — goes through the backend's ``_fetch_if_stale``."""
         from .evidence_store_fs import _sidecars
 
-        folder = self._cache_root(key.project_id).joinpath(*_board_folders(key.board or "_project"))
-        folder = folder / key.kind
+        folder = self.cached_folder(key)
         if not key.name:
+            if key.kind == "export" and self.to_prove:  # not offered once its folder is gone
+                self._artifact_root(key.kind, key.project_id, key.board)
             folder.mkdir(parents=True, exist_ok=True)
             return folder
         remote = self._artifact_root(key.kind, key.project_id, key.board) / guard_component(

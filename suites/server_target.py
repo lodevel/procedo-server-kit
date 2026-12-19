@@ -46,7 +46,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import zlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -55,6 +55,7 @@ import pytest
 from reference_server import start, stop
 
 from procedo.core.evidence_http import ApiEndpoint
+from procedo.core.evidence_store import SignIn
 
 SERVER_ENV = "PROCEDO_KIT_SERVER"
 CA_BUNDLE_ENV = "PROCEDO_KIT_CA_BUNDLE"
@@ -154,6 +155,13 @@ def endpoint(base_url: str) -> ApiEndpoint:
     return ApiEndpoint(base_url=base_url, tls=False, insecure=True)
 
 
+def lookup(user: str, token: str) -> Callable[[str], SignIn]:
+    """This PC's saved sign-in for the server the suites talk to, saved for the connection
+    :func:`endpoint` makes to it."""
+    saved = SignIn(user, token, saved_for=endpoint(external() or "http://127.0.0.1/").protection)
+    return lambda _key: saved
+
+
 @contextmanager
 def serve(root: Path, tokens: dict, **limits: Any) -> Iterator[tuple[str, Any]]:
     """The server a case talks to, as ``(base_url, the reference server or None)``: a new
@@ -201,13 +209,31 @@ def fresh_suffix() -> str:
     return uuid.uuid4().hex[:8]
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A request with a token goes to the address it names and no other, as the app's do."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise AssertionError(
+            f"{req.full_url} answered {code}, a redirect: this kit follows none, so the token "
+            "is sent nowhere else. Give PROCEDO_KIT_SERVER the server's own address."
+        )
+
+
+def _open(request: urllib.request.Request, timeout: float) -> Any:
+    """Send *request* with the kit's TLS context, following no redirect."""
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=tls_context()), _NoRedirect()
+    )
+    return opener.open(request, timeout=timeout)
+
+
 def info(base_url: str) -> dict:
     """``GET /api/v1/info`` with the bench's token: the server's name, limits and the login."""
     request = urllib.request.Request(
         base_url.rstrip("/") + "/api/v1/info",
         headers={"Authorization": f"Bearer {token('bench')}", "Accept": "application/json"},
     )
-    with urllib.request.urlopen(request, timeout=30, context=tls_context()) as answer:
+    with _open(request, timeout=30) as answer:
         return json.loads(answer.read())
 
 
@@ -819,7 +845,7 @@ def _send(method: str, base: str, path: str, body: dict | None, login: str, what
         method=method,
     )
     try:
-        with urllib.request.urlopen(request, timeout=60, context=tls_context()) as answer:
+        with _open(request, timeout=60) as answer:
             data = answer.read()
     except urllib.error.HTTPError as exc:
         text = exc.read()[:240].decode("utf-8", "replace")

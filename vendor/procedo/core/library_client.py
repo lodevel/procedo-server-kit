@@ -35,14 +35,16 @@ Qt-free: the dialog runs these on the sync worker.
 
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path, PurePath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import (
+    app_home,
     app_settings,
     bundle_registry,
     config_manager,
@@ -54,13 +56,20 @@ from . import (
     project_transport,
     server_offer,
     server_settings,
+    wording_sets,
 )
-from .evidence_store import EvidenceError, OpContext, credential_key
+from .evidence_store import EvidenceError, OpContext, endpoint_identity
 from .evidence_tree import TreeIO, make_dirs, read_json
 from .library_entry import KINDS, Entry
 from .project_origin import Origin
 
+if TYPE_CHECKING:
+    from .project_store import LibrarySource
+
 log = logging.getLogger(__name__)
+
+#: What a template kind's folder holds (:func:`load_template`).
+Template = export_packages.ExportPackage | wording_sets.WordingSet | export_packages.ReportTool
 
 #: Where each kind lives on THIS PC. Called, never bound: a test redirects a
 #: library by patching the module attribute these read.
@@ -68,6 +77,8 @@ LOCAL_ROOTS: dict[str, Callable[[], Path]] = {
     library_entry.BUNDLE: lambda: bundle_registry.bundle_store_path(),
     library_entry.EXPORT: lambda: export_packages.local_exports_dir(),
     library_entry.REPORT: lambda: export_packages.local_reports_dir(),
+    library_entry.WORDING: lambda: wording_sets.local_wording_dir(),
+    library_entry.REPORT_TOOL: lambda: export_packages.local_report_tools_dir(),
     library_entry.CONFIG: lambda: config_manager.get_configs_dir(),
 }
 
@@ -87,6 +98,45 @@ class LibraryConflict(EvidenceError):
 
     def __init__(self, message: str) -> None:
         super().__init__("invalid", message)
+
+
+#: The kinds a server older than them may not offer: it refuses listing them, and what it does
+#: offer is still listed (:func:`listing`).
+NEWER_KINDS = (library_entry.REPORT_TOOL,)
+
+
+class KindNotOffered(EvidenceError):
+    """A server that does not offer a kind of :data:`NEWER_KINDS`: older than it."""
+
+    def __init__(self, kind: str) -> None:
+        super().__init__("invalid", no_kind_sentence(kind))
+        self.library_kind = kind
+
+
+def no_kind_sentence(kind: str) -> str:
+    """Why nothing of *kind* goes to this server, in the words every window says it in."""
+    return f"This server does not offer {KINDS[kind].label.lower()}s."
+
+
+def listing(
+    library: LibrarySource, kinds: tuple[str, ...], ctx: OpContext | None = None
+) -> tuple[list[Entry], tuple[str, ...]]:
+    """What *library* lists of each of *kinds*, and the kinds it does not offer. Reads the server:
+    on a worker."""
+    listed: list[Entry] = []
+    refused: list[str] = []
+    for kind in kinds:
+        try:
+            listed += library.list(kind, ctx)
+        except KindNotOffered:
+            refused.append(kind)
+    return listed, tuple(refused)
+
+
+def offers(library: LibrarySource, kind: str, ctx: OpContext | None = None) -> bool:
+    """Whether *library* takes *kind*: only a kind of :data:`NEWER_KINDS` is asked (one listing).
+    Reads the server: on a worker."""
+    return kind not in NEWER_KINDS or not listing(library, (kind,), ctx)[1]
 
 
 # ---------------------------------------------------------------------------
@@ -110,12 +160,28 @@ def local_entry(kind: str, item_id: str, version: str) -> Entry | None:
     A configuration answers only for the version it actually has: asked about
     another one it says "nothing", because the one folder it has is taken.
     """
-    entry = library_entry.read(kind, local_folder(kind, item_id, version))
+    shipped = (
+        bundle_registry.shipped_bundle_slot(item_id, version)
+        if kind == library_entry.BUNDLE
+        else None
+    )
+    entry = library_entry.read(kind, shipped or local_folder(kind, item_id, version))
     return entry if entry is not None and entry.version == version else None
 
 
 def local_entries(kind: str) -> list[Entry]:
     """Every version of every id this PC holds, by ``(id, version)``."""
+    if kind == library_entry.BUNDLE and app_home.is_installed():
+        return [
+            entry
+            for bundle in bundle_registry.enumerate_bundles()
+            if (
+                entry := library_entry.read(
+                    kind, bundle.root, manifest=bundle.manifest, loaded=bundle.loaded_files()
+                )
+            )
+            is not None
+        ]
     root = LOCAL_ROOTS[kind]()
     if not root.is_dir():
         return []
@@ -130,21 +196,32 @@ def local_entries(kind: str) -> list[Entry]:
     return sorted(out, key=lambda e: (e.id, e.version))
 
 
-def add_template(kind: str, folder: Path) -> tuple[Entry, bool]:
+def add_template(
+    kind: str | tuple[str, ...], folder: Path, named: Mapping[str, str] | None = None
+) -> tuple[Entry, bool]:
     """Take the template *folder* (``schema.json`` beside its template) into this PC's
     library of *kind* under the id and version its ``schema.json`` gives: ``(its entry,
-    whether it was copied)``.
+    whether it was copied)``. *kind* may be several kinds (the Library's *Reports* tab: an HTML
+    template or a report tool): the one its ``schema.json`` names (:func:`kind_of`).
 
     The same id and version here with the same content: nothing to do, ``False``. Other
     content under that version: refused, nothing written — a library item is never replaced.
     A folder that is not a template of *kind* is refused, saying which file is missing. The
     files are staged under a dot-name and renamed into place last, as a download is, and the
     staged copy is what is compared: a ``__pycache__`` or a shell file in *folder* is not content.
+
+    *named*: the copy's own ``package_id``, ``package_version`` and ``title``, in its
+    ``schema.json`` instead of the folder's (a wording set: :mod:`wording_share`).
     """
     folder = Path(folder)
+    kind, package = _template_in((kind,) if isinstance(kind, str) else kind, folder)
     spec = KINDS[kind]
-    package = _template_in(kind, folder)
-    for value in (package.package_id, package.version):
+    item_id, version = package.package_id, package.version
+    if named is not None:
+        item_id, version = named[spec.id_field], named[spec.version_field]
+    if why := needs_name(kind, item_id):
+        raise EvidenceError("invalid", why)
+    for value in (item_id, version):
         if not bundle_registry.is_safe_component(value):
             # Hardened at the point of use: the id and the version become folder names.
             raise EvidenceError(
@@ -152,7 +229,7 @@ def add_template(kind: str, folder: Path) -> tuple[Entry, bool]:
                 f"{value!r} in {folder / spec.manifest} cannot name a folder: use letters, "
                 "digits, '.', '_' and '-'.",
             )
-    target = local_folder(kind, package.package_id, package.version)
+    target = local_folder(kind, item_id, version)
     root = LOCAL_ROOTS[kind]()
     root.mkdir(parents=True, exist_ok=True)
     staging = root / f"{STAGING}{uuid.uuid4().hex[:8]}"
@@ -162,8 +239,10 @@ def add_template(kind: str, folder: Path) -> tuple[Entry, bool]:
             staging,
             ignore=shutil.ignore_patterns("__pycache__", *library_entry.OS_SHELL_BASENAMES),
         )
+        if named is not None:
+            library_entry.rename(kind, staging, named)
         added = library_entry.read(kind, staging)
-        if added is None or (added.id, added.version) != (package.package_id, package.version):
+        if added is None or (added.id, added.version) != (item_id, version):
             # The manifest changed under the copy.
             raise EvidenceError("invalid", f"{folder} changed while it was copied: add it again.")
         here = library_entry.read(kind, target)
@@ -182,16 +261,58 @@ def add_template(kind: str, folder: Path) -> tuple[Entry, bool]:
     finally:
         _drop_staging(staging)
     log.info("Added %s %s from %s into %s", kind, added.ref, folder, target)
+    export_packages.read_again()  # Local offers one more: every project and the other app see it
     return library_entry.read(kind, target) or added, True
 
 
-def _template_in(kind: str, folder: Path) -> export_packages.ExportPackage:
-    """The template *folder* holds, of *kind*; refused, saying why, when it holds none."""
-    manifest = KINDS[kind].manifest
+def load_template(kind: str, folder: Path, source: str, schema: bytes | None = None) -> Template:
+    """The template of *kind* in *folder*, the wording set or the report tool: raises ``OSError``
+    or ``ValueError`` when it holds none; *schema*: its ``schema.json``'s bytes, read already."""
+    if kind == library_entry.WORDING:
+        return wording_sets.load_set(folder, wording_sets.PACKAGE, source, schema)
+    if kind == library_entry.REPORT_TOOL:
+        return export_packages.load_report_tool(folder, source, schema)
+    return export_packages.load_export_package(folder, source, schema)
+
+
+def kind_of(kinds: tuple[str, ...], schema: bytes) -> str:
+    """Which of the library *kinds* a template folder holds, by the ``kind`` of its
+    ``schema.json`` (*schema*: its bytes): the first when it names none of them, so that loading
+    it as that one says what is wrong."""
+    if len(kinds) == 1:
+        return kinds[0]
+    try:
+        manifest = json.loads(schema)
+    except ValueError:  # loading it says why
+        return kinds[0]
+    named = library_entry.of_schema(manifest.get("kind")) if isinstance(manifest, dict) else None
+    return named if named in kinds else kinds[0]
+
+
+def needs_name(kind: str, item_id: str) -> str:
+    """Why *item_id* cannot be shared ("" when it can): each PC's own sentences have the same
+    id, and each project's, so one person's would replace another's."""
+    if kind != library_entry.WORDING or item_id not in wording_sets.OWN_SETS:
+        return ""
+    return (
+        "These are a person's own sentences, which need a name to be shared: To library\u2026 in the "
+        "Wording window gives a copy of them one."
+    )
+
+
+def _template_in(kinds: tuple[str, ...], folder: Path) -> tuple[str, Template]:
+    """The template *folder* holds, of one of *kinds* (:func:`kind_of`), and that kind; refused,
+    saying why, when it holds none."""
+    manifest = KINDS[kinds[0]].manifest
     if not (folder / manifest).is_file():
         raise EvidenceError("invalid", f"{folder} is not a template: {manifest} is missing.")
     try:
-        package = export_packages.load_export_package(folder, "library")
+        schema = (folder / manifest).read_bytes()
+        kind = kind_of(kinds, schema)
+        package = load_template(kind, folder, "library", schema)
+        if kind == library_entry.WORDING:  # a damaged language is never shared
+            for language in wording_sets.languages(package):
+                wording_sets.entries(package, language)
     except (OSError, ValueError) as exc:
         raise EvidenceError("invalid", f"{folder} is not a template: {exc}.") from exc
     takes = export_packages.RENDER_KINDS[kind]
@@ -201,7 +322,7 @@ def _template_in(kind: str, folder: Path) -> export_packages.ExportPackage:
             f"{KINDS[kind].label}s take kind {' or '.join(repr(k) for k in takes)}: "
             f"{folder / manifest} says kind {package.kind!r}.",
         )
-    return package
+    return kind, package
 
 
 def other_content_sentence(entry: Entry) -> str:
@@ -354,6 +475,8 @@ class ServerLibrary:
 
 def to_publish(kind: str, item_id: str, version: str) -> Entry:
     """This PC's ``<id>@<version>`` of *kind*, which a publish sends; ``not_found`` without it."""
+    if why := needs_name(kind, item_id):
+        raise EvidenceError("invalid", why)
     entry = local_entry(kind, item_id, version)
     if entry is None or entry.root is None:
         raise EvidenceError(
@@ -381,6 +504,14 @@ def install(
         if into is None
         else (into / remote.id / remote.version)
     )
+    if kind == library_entry.BUNDLE and into is None:
+        shipped = bundle_registry.shipped_bundle_slot(remote.id, remote.version)
+        if shipped is not None:
+            local = library_entry.read(kind, shipped)
+            if local is not None and local.content_sha256 == remote.content_sha256:
+                return shipped
+            raise LibraryConflict(f"Bundle {remote.ref} ships with Procedo.")
+    app_home.check_writable_location(target)
     local = library_entry.read(kind, target)
     # The VERSION too: a configuration keeps one folder per name, and the
     # same bytes under another version number are another library item.
@@ -410,6 +541,8 @@ def install(
         _drop_staging(staging)
         raise
     log.info("Downloaded %s %s into %s", kind, remote.ref, target)
+    if into is None and kind in export_packages.RENDER_KINDS:
+        export_packages.read_again()  # a template landed in Local: as add_template
     return target
 
 
@@ -428,17 +561,18 @@ def library_server() -> server_settings.Server | None:
     else the first of this PC's servers (the picked one renamed or removed too);
     ``None`` when it has none. Reads this PC's settings."""
     found = server_settings.servers()
-    picked = str(app_settings.load_app_settings().get(PICKED) or "").strip().casefold()
+    picked = app_settings.typed(PICKED, str, "").strip().casefold()
     chosen = (s for s in found if s.name.strip().casefold() == picked)
     server = next(chosen, found[0] if found else None)
     web = server is not None and server.backend == server_offer.WEB_SERVER
-    _last_web_server[0] = credential_key(server.spec) if web else ""
+    _last_web_server[0] = endpoint_identity(server.spec) if web else ""
     return server
 
 
 def pick_library_server(name: str) -> None:
-    """Point every library at this PC's server called *name*, from now on."""
-    app_settings.update_app_settings(lambda data: data.update({PICKED: name}))
+    """Point every library at this PC's server called *name*, from now on: queued, the list's
+    pick never waits for the settings writer."""
+    app_settings.queue_update(lambda data: data.update({PICKED: name}))
 
 
 def not_offered() -> str:

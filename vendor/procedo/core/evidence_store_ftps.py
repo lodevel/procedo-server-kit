@@ -46,6 +46,7 @@ from .evidence_ftps_conn import FtpsEndpoint
 from .evidence_remote_cache import flag
 from .evidence_server_store import ServerTreeStore
 from .evidence_store import EvidenceError, ParamSpec, register
+from .sign_in_protection import Protection
 
 log = logging.getLogger(__name__)
 
@@ -135,6 +136,12 @@ class FtpsStore(ServerTreeStore):
 
     _TREE = FtpsTree
     _parse_endpoint = staticmethod(_endpoint)
+
+    @classmethod
+    def protection_of(cls, spec: dict[str, Any]) -> Protection:
+        # Off the settings themselves: a saved sign-in picked in Settings names no folder.
+        params = {"base_path": "/", **{k: v for k, v in (spec.get("params") or {}).items() if v}}
+        return _endpoint(params).protection
 
     @classmethod
     def sync_params(cls, spec: dict[str, Any]) -> dict[str, Any]:

@@ -1,8 +1,8 @@
 """Boards: list (E4), a board's results (E5), its lot and fields (E15).
 
 A board is its part number, revision and serial (§4.11); the board with neither of the first
-two is the "no part number" group, where every format-1 result lands. A board comes into being
-with its first run (E1), entry (E15) or report or draft (E10), and is never removed.
+two is the "no part number" group, where a project that made both optional writes. A board comes
+into being with its first run (E1), entry (E15) or report or draft (E10), and is never removed.
 """
 
 from __future__ import annotations

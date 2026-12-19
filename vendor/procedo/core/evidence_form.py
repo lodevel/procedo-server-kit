@@ -29,15 +29,17 @@ listing index, a part file) is a unit of its own (:data:`FILE`): a folder takes 
 the database answers that it cannot hold it, and the move leaves it where it is and says so —
 except the listing index, a cache every store rebuilds from what it holds (:func:`is_derived`).
 
-Qt-free, I/O-free but for :func:`held_of_file`.
+Qt-free, I/O-free but for :func:`held_of_file` and :class:`Fetcher` (a source's file fetched and
+read once).
 """
 
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
@@ -232,7 +234,63 @@ def is_derived(rel: Rel) -> bool:
     return rel[0] == INDEX and len(rel) > 1
 
 
-Fetch = Callable[[Rel], "Path | None"]
+#: The staged files' names: each one new.
+_STAGED = itertools.count(1)
+
+
+class Fetcher:
+    """The files of one unit a pass lands (:meth:`EvidenceForm.put_unit`), fetched from *source*:
+    calling it with a file gives that file as a local file (staged in *scratch* when it is not one
+    already; ``None``: the source holds no bytes for it), read once for what it holds as the
+    source had it (:meth:`held`, :func:`held_of_file`) and the digest and size of its bytes
+    (:meth:`raw`; the same but for a document, whose held is of its canonical text): a
+    destination landing it takes those instead of reading the file again."""
+
+    def __init__(
+        self, source: EvidenceForm, scratch: Path, check_cancel: Callable[[], None]
+    ) -> None:
+        self._source, self._scratch, self._check_cancel = source, scratch, check_cancel
+        self._held: dict[Rel, Held] = {}
+        self._raw: dict[Rel, Held] = {}
+        self._outer: Mapping[Rel, Rel] | None = None  # :meth:`within`
+
+    def __call__(self, rel: Rel) -> Path | None:
+        self._check_cancel()
+        rel = self._name(rel)
+        # A name of its own, never one an earlier unit's file had in the same scratch folder.
+        local = self._source.fetch(rel, self._scratch / str(next(_STAGED)))
+        if local is None:
+            return None
+        if is_document(rel):
+            data = local.read_bytes()
+            self._held[rel] = held_of(rel, data)
+            self._raw[rel] = hashlib.sha256(data).hexdigest(), len(data)
+        else:
+            self._held[rel] = self._raw[rel] = held_of_file(rel, local)
+        return local
+
+    def held(self, rel: Rel) -> Held | None:
+        """What the fetched file *rel* holds as the source had it; ``None``: not fetched."""
+        return self._held.get(self._name(rel))
+
+    def raw(self, rel: Rel) -> Held | None:
+        """The digest and size of the fetched file *rel*'s bytes; ``None``: not fetched."""
+        return self._raw.get(self._name(rel))
+
+    def read(self, rel: Rel) -> tuple[Held, Held]:
+        """:meth:`raw` and :meth:`held` of a file it fetched (``KeyError``: one it did not)."""
+        name = self._name(rel)
+        return self._raw[name], self._held[name]
+
+    def within(self, outer: Mapping[Rel, Rel]) -> Fetcher:
+        """This fetch as a deletion's item sees it: its file *rel* is the file ``outer[rel]``,
+        fetched and read into this one's (the pass asks this one what each file held)."""
+        inner = Fetcher(self._source, self._scratch, self._check_cancel)
+        inner._held, inner._raw, inner._outer = self._held, self._raw, outer
+        return inner
+
+    def _name(self, rel: Rel) -> Rel:
+        return rel if self._outer is None else self._outer[rel]
 
 
 class EvidenceForm(Protocol):
@@ -287,12 +345,13 @@ class EvidenceForm(Protocol):
     def held_file(self, rel: Rel) -> Held | None:
         """What one file holds now, asked at the call."""
 
-    def prepare(self, project_id: str, source: str = "") -> None:
-        """Make the destination ready for this project's evidence (a folder made and marked,
-        a database's project row and its record of the import from *source*)."""
+    def prepare(self, project_id: str, source: str = "", *, make: bool = True) -> None:
+        """Make the destination ready for this project's evidence (a folder made and marked —
+        without *make*, one that is not there is refused —, a database's project row and its
+        record of the import from *source*)."""
 
     def put_unit(
-        self, unit: Unit, rels: list[Rel], fetch: Fetch, *, replace: bool = True
+        self, unit: Unit, rels: list[Rel], fetch: Fetcher, *, replace: bool = True
     ) -> dict[Rel, Answer]:
         """Land one unit, its files fetched from the source by *fetch*; idempotent: what the
         storage already holds exactly is not written again. ``replace=False`` (add missing)

@@ -208,12 +208,12 @@ serial. A new revision is a new board, with no results of its own.
 
 | Rule | |
 |---|---|
-| Optional parts | `part_number` and `board_revision` may be absent: the project made them optional, or the result is a format-1 one (5.5). |
+| Optional parts | `part_number` and `board_revision` may be absent: the project made them optional. |
 | Comparison | Each of the three is compared as a name (2.4). |
 | <a id="rule-2.6.empty-value-400"></a>No empty value | None of the three is ever `""` (absent means none). The one exception: a project-level export's `serial` is `""` (5.10). A server refuses `""` with `400 bad_request`. |
 | <a id="rule-2.6.blanks-400"></a><a id="rule-2.6.filter-matches-nothing"></a>No blanks around | None of the three begins or ends with a blank. A server refuses one that does with `400 bad_request` wherever a call names one board or sends one. In a list or search filter, such a value is not refused: it matches nothing, as any value no board has. |
 | <a id="rule-2.6.query-empty-is-none"></a>In a query | A query parameter naming one of them with an empty value means "none". |
-| The "no part number" board | The board with neither a part number nor a revision. It holds every format-1 result and the runs of a project that made both optional. |
+| The "no part number" board | The board with neither a part number nor a revision. It holds the runs of a project that made both optional. |
 | `_unsorted` | A run made with "no serial" chosen at the bench carries the serial `_unsorted`. For a server it is a board like any other: nothing to do. |
 
 ### 2.7 Times
@@ -234,7 +234,7 @@ serial. A new revision is a new board, with no results of its own.
 | Versions | `version`, `replaces` (of a file), a part's name, an entry of `have`, `details.missing`: the same digest written `sha256:<hex>` (`^sha256:[0-9a-f]{64}$`). |
 | Numbers | JSON numbers. A value JSON cannot hold (NaN, infinity) is never written as a number (5.7). |
 | <a id="rule-2.8.own-fields-strings"></a>Project's own fields | The values of a run's `extra`, a report's `fields` and a board's `details` are strings (`{"Customer": "ACME"}`). Another type is refused: `400 bad_request`. |
-| <a id="rule-2.8.format-version-400"></a>`format_version` | An integer on every top-level object: Project, Test, Release, Run, Annotation, Artifact, Board, BoardResults, Bench, Storage, LibraryItem. It is `2` for Run, Artifact, Board and BoardResults (a Run or an Artifact may also be `1`, 5.5), `1` for the others. Nested objects (File, Bundle, Draft, Phase, Measurement, RunFile, TestPointer, BoardEntry) carry the version of the object holding them. A new optional field does not change it. A value the object does not have: `400 bad_request` with `details: {"format_version": <sent>, "known": <highest taken for that object>}`. |
+| <a id="rule-2.8.format-version-400"></a>`format_version` | An integer on every top-level object: Project, Test, Release, Run, Annotation, Artifact, Board, BoardResults, Bench, Storage, LibraryItem. It is `2` for Run, Artifact, Board and BoardResults, `1` for the others. Nested objects (File, Bundle, Draft, Phase, Measurement, RunFile, TestPointer, BoardEntry) carry the version of the object holding them. A new optional field does not change it. A value the object does not have: `400 bad_request` with `details: {"format_version": <sent>, "known": <highest taken for that object>}`. |
 
 ### 2.9 Text documents and references
 
@@ -277,7 +277,9 @@ unsupported_filter` on the two searches (E2, E8), `400 bad_request` on every oth
 
 ### 2.12 Compression
 
-- <a id="rule-2.12.gzip-json-body"></a>A plain JSON body is sent with `Content-Encoding: gzip` when the other side accepts it.
+- <a id="rule-2.12.gzip-json-body"></a>A plain JSON request body may come with `Content-Encoding: gzip` (the app compresses
+  one over 1 KiB): a server takes it. A server SHOULD gzip a plain JSON answer when the
+  request's `Accept-Encoding` allows it (the app's always does).
 - <a id="rule-2.12.plain-json-part"></a>In a multipart body, up or down, no part carries a `Content-Encoding`: the `json` part
   is plain JSON, a file part the file's bytes. Many multipart parsers drop a part's headers, so a
   gzipped part would be unreadable to them. A server may ignore a request part's
@@ -331,7 +333,7 @@ only by its evidence) before it reads its body, so its body's form (5) comes aft
 | <a id="rule-3.1.no-absolute-url"></a><a id="rule-3.1.opaque-continuation"></a>No URLs in answers | No answer body or header carries an absolute URL of this API. A `cursor`, a change `token` and every other continuation value is an **opaque token**, not a link. The app sends it back on the base it already has. |
 | <a id="rule-3.1.segment-decoding"></a>Path segments | A segment carrying a name (`{test}`, `{serial}`, an artifact's `{name}`, a library item's `{id}` and `{version}`) is that name in UTF-8, percent-encoded on its own. The server splits the path on literal `/` first, then percent-decodes each segment exactly once. So a name holding `/` (sent as `%2F`) stays one segment. |
 | <a id="rule-3.1.query-plus"></a>Query values | `+` is a literal plus, never a space (a part number may hold `/`, `#` or `+`). |
-| <a id="rule-3.1.plain-http"></a>Plain HTTP | Only a test server on the loopback address may serve plain `http`. The app reaches it only with an explicit "insecure" setting. Every other rule stands. |
+| <a id="rule-3.1.plain-http"></a>Plain HTTP | Only a test server on the loopback address may serve plain `http`. The app reaches it only with an explicit "insecure" setting. The app follows no redirect, from `http` to `https` included: the token goes only to the address the user entered. Every other rule stands. |
 
 In this document, paths are written without the `/api/v1` prefix (`/projects` means
 `<base>api/v1/projects`), except in section 3.
@@ -442,14 +444,15 @@ the data itself (`machine_id`), never by the login.
 
 | Item | Requirement | Level |
 |---|---|---|
-| <a id="rule-3.6.tls"></a>TLS | `https` only (except a loopback test server, 3.1). A corporate private CA is expected; the app is configured with a CA bundle, and its certificate check cannot be switched off. | MUST |
+| <a id="rule-3.6.tls"></a>TLS | `https` only (except a loopback test server, 3.1). A corporate private CA is expected: the app checks the server's certificate against the authorities its PC trusts, or against a CA bundle it is given. A PC may turn that check off for one server (*Accept any certificate*, to try a self-signed certificate): the connection stays encrypted, and nothing changes for the server. | MUST |
 | <a id="rule-3.6.proxy"></a>Proxy | Whatever reverse proxy fronts the API must pass `Authorization` through untouched, allow at least the body sizes `/info` advertises, not rewrite `Date`, and neither strip nor add `X-Bench-Store`. It **streams a request's body** to the API as it arrives, never holding a whole upload first (nginx: `proxy_request_buffering off`), so the answer to an upload reaches the app within 30 s of its last byte. It may buffer answers, as long as each answer's first byte reaches the app within 30 s. These are outcomes the app sees, not settings: README hand check 12. `Expect: 100-continue` and the `413` before the body (below) are the API process's; a proxy that answers `100 Continue` itself is allowed, and the body then travels before the API's `413`. | MUST |
 | Client timeouts | The app connects within 5 s, then allows a **stall** of 30 s that restarts on every byte of progress, so a large transfer on a slow link is not cut at 30 s. | (the app's side) |
 | <a id="rule-3.6.keep-alive"></a>Keep-alive | HTTP/1.1 persistent connections, idle timeout ≥ 60 s. The app keeps about 4 idle connections per server. HTTP/2 welcome, not required. One connection serves at least five sequential requests. | MUST |
 | <a id="rule-3.6.length-required"></a>`Content-Length` | Required on a request with a body. A chunked body with no declared length: `411 length_required`. | MUST |
 | <a id="rule-3.6.too-large-before-body"></a>Size limits | Enforced with `413 too_large` **before** the body is read: `limits.max_upload_bytes` for a JSON request (parts included), `limits.max_file_bytes` for a file sent alone (B1). `Expect: 100-continue` is honoured, so a 413 does not cost the body. | MUST |
 | Range | B2 only: `Accept-Ranges: bytes`, `206`, `Content-Range`, `416`. A JSON request or answer has no `Range` and no resumable form. | MUST |
-| Compression | `Content-Encoding: gzip` on a plain JSON body, both ways (2.12). | SHOULD |
+| Compression | A plain JSON request body sent with `Content-Encoding: gzip` is taken (2.12). | MUST |
+| Compressed answers | A plain JSON answer gzipped when the request's `Accept-Encoding` allows it (2.12). | SHOULD |
 | No compression | Never on a multipart body, as a whole or a part, up or down (2.12); never on a file's bytes (B1, B2). | MUST |
 
 ### 3.7 What the app depends on
@@ -627,7 +630,8 @@ One file of a project, listed under its path.
   travels as the Releases);
 - at any depth: `__pycache__/`, `.venv`, `.media_cache`, `.bundle_installed.json`, `.project_id`,
   and a folder `.<name>.deleting` (or `.deleting2`, `.deleting3`…) or `.<name>.copying` (or
-  `.copying2`…), a test the app is deleting or copying;
+  `.copying2`…), a test the app is deleting or copying, and a folder `.<name>.new-` followed by 8
+  lowercase hex digits, a test the app is still making;
 - a file named `.project_id.lock`, `.evidence-rename.json`, `.llm_session.json`,
   `.llm_chat_history.json`, `bench_unsafe.json`, `bench_preflight.json` or
   `bench_fingerprints.json`, and any `*.part` or `*.bak`.
@@ -760,10 +764,9 @@ under its test's `test_id`.
 | <a id="rule-5.4.document-names"></a>`documents` | map name → File | no | The documents by their names in the test: exactly those P10 named. A path under `tests/<test>/` is named without that folder (`procedure.json`, `openhtf/…`); a `functions/` path is kept whole (`functions/rails.py`). Absent in a list. |
 | `note` | string | no | What changed, as the person wrote it. |
 | `released_at` | time | *answer* | When the server made it. |
-| `released_by` | string | no | Who released (the PC's user name). |
+| `released_by` | string | no | Who released: the PC's user name, or, on a server listing U1, one of its users (6.8). |
 | `pc` | string | no | That PC's name. |
 | `machine_id` | string | no | The PC it was released from. |
-| <a id="rule-5.4.numbered-before-releases"></a>`numbered_before_releases` | boolean | no | `true`: a number a test carried before releases existed, kept so the next one follows it; its documents were not kept. |
 | <a id="rule-5.4.release-missing"></a>`missing` | map name → string | *answer* | As a Project's, for its documents, by name. |
 
 A test whose last file is removed (P9) leaves its releases under its `test_id` and loses its
@@ -784,7 +787,7 @@ One execution of one test on one board. **Written once.**
 
 | Field | Type | Req. | Meaning |
 |---|---|---|---|
-| `format_version` | integer | yes | 2, or 1 for a run recorded without the board identity (below). |
+| `format_version` | integer | yes | 2 |
 | <a id="rule-5.5.run-project-id"></a>`project_id` | string | no | When sent, it must equal the path's. **Every answer carries it**, so a run found across projects (E2) names its own. |
 | `project_name` | string | no | The project's name, used only when this push is the first the server sees of the project. |
 | <a id="rule-5.5.run-summary"></a>`run_id` | string | yes | 2.3. |
@@ -794,7 +797,6 @@ One execution of one test on one board. **Written once.**
 | `test` | string | yes | The test's name when it ran: a record, kept as sent (NFC), never changed. |
 | `test_id` | string | yes | The test that ran. The run is filed under it, never under the name. |
 | `firmware_version` | string | no | The firmware on the board when it ran (the run's, not the board's). |
-| <a id="rule-5.5.lot-format-2-400"></a>`lot` | string | no | **Format 1 only**: the lot such a run recorded, kept as it was. A format-2 run that sends it is refused: `400 bad_request` (the lot is the board's, 5.11). |
 | `extra` | object (string values) | no | The project's own fields entered at each run, `{name: value}`. A search by it may be slower. |
 | `started` | time | no | When the run started. |
 | `ended` | time | when `complete` | When the run was saved. |
@@ -804,9 +806,9 @@ One execution of one test on one board. **Written once.**
 | `machine_id` | string | yes | The bench that ran it. |
 | `station_id` | string | no | That bench's station name (else its hostname). |
 | `test_version` | integer ≥ 1 | no | The release that ran (under `test_id`), or the release a draft came from; absent: a draft of a never-released test. |
-| `draft` | boolean | yes | `true` when a draft ran; its documents are then among its files (role `definition`). |
+| `draft` | boolean | yes | `true` when a draft ran (what ran is no release's). The documents a draft ran with are among its files (role `definition`), or inside its record in a project that keeps a run in one file; a run of a release may keep a copy there too. |
 | `definition_sha256` | string (hex) | no | The fingerprint of what ran. |
-| `bundle_id`, `bundle_version` | string | no | The bundle it ran on. |
+| `bundle_id`, `bundle_version` | string | no | The bundle it ran on. (Whether its files matched the bundle's signature is said inside the record, `metadata.procedo.bundle.modified`, which the server keeps as sent: no field of the Run.) |
 | `app_version` | string | no | The app's version. |
 | `bench_values` | object | no | The bench values it ran with, `{constant: value}`. |
 | <a id="rule-5.5.run-full"></a>`phases` | list of Phase | yes | Every phase of the record, in order; `[]` for an incomplete run. |
@@ -826,17 +828,11 @@ One execution of one test on one board. **Written once.**
 <a id="rule-5.5.run-summary-light"></a>**RunSummary** (in lists) is the Run without `phases`, `files`, `missing`, `bench_values` and
 `extra`. It keeps `annotation`.
 
-<a id="rule-5.5.format-1-board"></a>**A format-1 run** was recorded without the board identity. It belongs to the "no part number"
-board, whatever `part_number` and `board_revision` it recorded: those stay as recorded (shown as
-information) and never move it to another board. Whatever names a board names its board, not what
-it recorded: E1's answer gives no `part_number` or `board_revision` for it, and E2's
-`part_number` and `board_revision` filters find it only with both empty.
-
 ```json
 {"format_version": 2, "run_id": "2026-10-26T22-20-42Z_7f3a1c9e04b2d8a6", "serial": "SN0042",
  "part_number": "AX-2210", "board_revision": "B", "test": "T1",
  "test_id": "3f9c2a1e-7b4d-4e8a-9c61-2d5b8e0f4a17", "firmware_version": "2.4.1",
- "extra": {}, "started": "2026-10-26T22:20:42Z", "ended": "2026-10-26T22:20:43Z",
+ "extra": {"Fixture": "F-7"}, "started": "2026-10-26T22:20:42Z", "ended": "2026-10-26T22:20:43Z",
  "verdict": "FAIL", "complete": true, "operator": "AL", "machine_id": "a41f7c02",
  "station_id": "BENCH-3", "test_version": 4, "draft": false,
  "definition_sha256": "6211f7f4…", "bundle_id": "baseline", "bundle_version": "3.0.0",
@@ -877,8 +873,8 @@ A reading or a check. A reading has no criterion; a check judges readings agains
 |---|---|---|---|
 | `name` | string | yes | As the record names it. Unique within its phase. |
 | `ord` | integer | yes | Its place among the run's measurements, from 1. |
-| `value_num` | number | no | The value when it is a number. A boolean, a list or a text leaves it absent. |
-| `value_text` | string | no | The value when it is a text; also the exact digits of an integer a double cannot hold, and `NaN`, `Infinity` or `-Infinity`. |
+| `value_num` | number | no | The value when it is a number. A truth, a list, a table or a text leaves it absent. |
+| `value_text` | string | no | The value when it is a text; `TRUE` or `FALSE` for a truth; also the exact digits of an integer a double cannot hold, and `NaN`, `Infinity` or `-Infinity`. |
 | `units` | string | no | The unit's suffix (`V`, `s`, `pct`). |
 | `outcome` | string | no | `PASS`, `FAIL`, `UNSET`, `PARTIALLY_SET`, `SKIPPED`. |
 | `validators` | list of string | no | The criterion as displayed (`27.8 <= x <= 28.2`). |
@@ -888,6 +884,9 @@ A reading or a check. A reading has no criterion; a check judges readings agains
 
 A value is never written twice (`value_num` or `value_text`), except the exact digits of an
 integer too large for a double: both (the number for range searches, the text exact).
+<a id="rule-5.7.truth-text"></a>A truth (a reading that is true or false) is the text `TRUE` or
+`FALSE`, never a number: a server offering E2 finds it by its reading's name, never by a bound. A
+list or a table (a dimensioned value) has neither field: the run's record keeps it.
 
 `criterion_kind` and the limits, from the criterion's own `kind`:
 
@@ -1004,12 +1003,11 @@ under `"test"`, every other key under `"criteria"`. Each `V` is
 
 ### 5.10 Artifact
 
-A report, an export or a report draft. `kind` + the board + `name` identify it. A format-1
-artifact belongs to the "no part number" board, as a format-1 run does.
+A report, an export or a report draft. `kind` + the board + `name` identify it.
 
 | Field | Type | Req. | Meaning |
 |---|---|---|---|
-| `format_version` | integer | yes | 2, or 1 for an artifact recorded without the board identity. |
+| `format_version` | integer | yes | 2 |
 | `kind` | string | yes | `report` (a board's report: its record, and the HTML page drawn from it), `export` (a project-level export: Word, Markdown, one-file record), `draft` (a report draft being edited). |
 | <a id="rule-5.10.serial-by-kind-400"></a>`serial` | string | yes | The board's serial; `""` for an export, always project-level. An export with a serial, or a report or draft without one: `400 bad_request`. |
 | `part_number`, `board_revision` | string | no | The rest of the board; absent: none, and always absent for an export. |
@@ -1206,13 +1204,16 @@ Older files stay readable where they are, in a storage no longer active.
 ### 5.16 LibraryItem
 
 One version of one item of the company's library: something a PC can install.
+<a id="rule-5.16.every-kind"></a>The server takes every kind below.
 
 | `kind` | What it is | Its manifest (where the app reads its id and version) |
 |---|---|---|
 | `bundle` | A bundle: rules, defaults, the Python wheels a project runs on. | `bundle.json`: `id`, `version` |
 | `config` | A project configuration template. | `config.json`: `manifest.name`, `manifest.version` |
 | `report` | A report template package (HTML). | `schema.json`: `package_id`, `package_version` |
+| `report_tool` | A report tool: a program that makes another file (a PDF, a sheet) from a report's record. | `schema.json`: `package_id`, `package_version` |
 | `export` | An export template package (Word, Markdown). | `schema.json`: `package_id`, `package_version` |
+| `wording` | A wording set: the sentences an export writes, one file per language. | `schema.json`: `package_id`, `package_version` |
 | `capability` | An equipment pack: grammar, schema, code generation and its driver library. | `pyproject.toml`: `project.name`, `project.version` |
 | `wizard` | An authoring wizard (a Python dialog). | `skill.md` front matter |
 | `skill` | A chat skill. | `skill.md` front matter |
@@ -1225,10 +1226,10 @@ One version of one item of the company's library: something a PC can install.
 | <a id="rule-5.16.item-roundtrip"></a>`kind` | string | yes | One of the kinds above. |
 | `id` | string | yes | The item's id. |
 | `version` | string | yes | Its version. `<id>@<version>` within its `kind` is its identity, **compared exactly**. |
-| `content_sha256` | string (hex) | yes | The digest of the item's files, its manifest left out: every file but the manifest, in the byte order of its `/` path, each adding its path, a NUL, its own sha256 and a NUL. Equal on both sides: the same item. (A bundle's manifest calls it `bundle_sha256`.) The server stores it, never computes it. |
-| `content_bytes` | integer ≥ 0 | no | The size of the files that digest counts. |
+| `content_sha256` | string (hex) | yes | The digest of the item's files, its manifest left out: every file but the manifest, in the byte order of its `/` path, each adding its path, a NUL, its own sha256 and a NUL. A bundle's digest counts its manifest too, under the path `bundle.json`, its sha256 being that of its JSON without `bundle_sha256`, `content_bytes` and `created_at`, keys sorted, no blank, UTF-8; a report tool's alike, under `schema.json`, without `content_sha256` and `content_bytes`. Equal on both sides: the same item. (A bundle's manifest calls it `bundle_sha256`.) The server stores it, never computes it. |
+| `content_bytes` | integer ≥ 0 | no | The size of the files that digest counts, the manifest left out. |
 | `manifest` | object | no | The item's manifest, **verbatim, never read**: the server does not check that its id and version are the item's. Absent in L1's list. |
-| <a id="rule-5.16.contains-code-400"></a><a id="rule-5.16.code-needs-publisher"></a>`contains_code` | boolean | yes | `true` for an item holding Python a PC would run. The publisher's word: the server opens no archive. It refuses only `false` for the four kinds that always hold code (`capability`, `wizard`, `tool`, `package`): `400 bad_request`. Only a `publisher` login publishes an item with `true`. The installing PC looks in the archive itself and treats one holding Python as code whatever the flag says. |
+| <a id="rule-5.16.contains-code-400"></a><a id="rule-5.16.code-needs-publisher"></a>`contains_code` | boolean | yes | `true` for an item holding Python a PC would run. The publisher's word: the server opens no archive. It refuses only `false` for the five kinds that always hold code (`capability`, `wizard`, `tool`, `package`, `report_tool`): `400 bad_request`. Only a `publisher` login publishes an item with `true`. The installing PC looks in the archive itself and treats one holding Python as code whatever the flag says. |
 | `archive` | File | yes | The version's folder as one zip; a part or a storage reference like any file. Over 1 MiB it is sent alone first (B1, owner `library`). |
 | `missing` | map | *answer* | `{"archive": "not_found" \| "damaged"}` when its archive is in an `api` storage and the server cannot give it; absent otherwise. |
 | `published_at` | time | *answer* | When the server took it. |
@@ -1665,8 +1666,7 @@ The server does this **in one step that either all happens or none of it**:
    `api` storage; for another storage, when the server can see it. Any missing: `409
    missing_files`, `details.missing`, nothing written.
 2. <a id="rule-E1.creates-project-board"></a><a id="rule-E1.project-name"></a>Creates the project when it does not know `project_id` (a project whose files live elsewhere
-   keeps only its evidence here; `project_name` names it), and the board when it is new (a
-   format-1 run's board is the "no part number" one).
+   keeps only its evidence here; `project_name` names it), and the board when it is new.
 3. <a id="rule-E1.push"></a>Stores the run. When the `run_id` exists already in this project, deleted or not:
    - <a id="rule-E1.replay"></a>the same JSON (the same sha256 of its bytes, every encoding undone) is a replay: `already`,
      and a deleted run stays deleted;
@@ -1675,8 +1675,8 @@ The server does this **in one step that either all happens or none of it**:
 4. Files the run under its `test_id` and applies the pointer rule (5.13) to that test id's mark on
    the board.
 
-Other refusals, `400 bad_request`: a format-2 run with `lot`; a board name `""` or with blanks
-around it; a value of `extra` that is not a string; an unknown `format_version`. <a id="rule-E1.project-id-match"></a>A `project_id`
+Other refusals, `400 bad_request`: a board name `""` or with blanks around it; a value of
+`extra` that is not a string; a `format_version` other than 2. <a id="rule-E1.project-id-match"></a>A `project_id`
 in the body must equal the path's. A server listing U1: an `operator` none of its users, `409
 unknown_operator`, nothing written (6.8). A server registering its boards (`boards_registered`,
 3.3): a new run on a board that is not registered (E4 does not list it), `409 unknown_board`,
@@ -1692,9 +1692,8 @@ Answer `200`:
 ```
 
 <a id="rule-E1.answer"></a>`status` is `saved` or `already`. `serial`, `part_number` and `board_revision` name the board the
-run was filed under, in its stored spelling (a format-1 run's has no part number or revision).
-`test_id` is the test it was filed under. `current`: it is now the current run of its `test_id` on
-the board. The app's outbox keeps the JSON bytes as first built, so a replay sends exactly the
+run was filed under, in its stored spelling. `test_id` is the test it was filed under. `current`:
+it is now the current run of its `test_id` on the board. The app's outbox keeps the JSON bytes as first built, so a replay sends exactly the
 same bytes.
 
 #### E2 · `GET /runs` — search runs
@@ -1708,13 +1707,13 @@ Paged. Across projects when `project_id` is absent. <a id="rule-E2.filters"></a>
 | `serial`, `operator`, `machine_id`, `firmware_version` | That value. |
 | `test_id` | That test's runs, whatever names it had. Not a lower-case UUID: `400 bad_request` (not `unsupported_filter`). |
 | `test` | Runs that **recorded** that name (a Run's `test`), whichever test that was and whatever it is called now. A plain match on the record: the server follows no rename. |
-| `part_number`, `board_revision` | The run's **board** has that value; empty: none (the "no part number" board, where every format-1 run is). |
-| `lot` | Runs on a board whose lot is that value, and format-1 runs that recorded it. |
+| `part_number`, `board_revision` | The run's **board** has that value; empty: none (the "no part number" board). |
+| `lot` | Runs on a board whose lot is that value. |
 | `field`, `field_value` | Runs with that value for one of the project's own fields: the run's (`extra`) or its board's (`details`). The field's name is compared exactly; the value by case folding. May be slower to search by. |
 | `verdict` | One or more, comma-separated. |
 | `test_version`, `definition_sha256`, `draft` | The version that ran. |
 | `from`, `to` | `ended` within `[from, to)`. A run with no `ended` never matches either. |
-| <a id="rule-E2.bound-without-measurement-400"></a>`measurement`, `value_min`, `value_max` | Runs with a measurement of that name, in any phase and attempt. With a bound, its `value_num` within the bounds, both inclusive (no `value_num`: no match); with no bound, any value. A bound without `measurement`: `400 bad_request`. |
+| <a id="rule-E2.bound-without-measurement-400"></a>`measurement`, `value_min`, `value_max` | Runs with a measurement of that name, in any phase and attempt. With a bound, its `value_num` within the bounds, both inclusive (no `value_num`: no match, a truth's `TRUE` or `FALSE` included, 5.7); with no bound, any value. A bound without `measurement`: `400 bad_request`. |
 | <a id="rule-E2.deleted-only"></a>`deleted` | `exclude` (default), `include`, `only`. |
 | <a id="rule-E2.limit-cursor"></a>`limit` | At most this many rows; absent: 100. The server may lower a larger one to its own ceiling, never below 500. |
 | `cursor` | The previous answer's `cursor`. |
@@ -1929,7 +1928,7 @@ Answer:
 - <a id="rule-E13.counts-to-delete"></a>`runs`, `artifacts`: how many went, one per run and one per artifact name (all its generations
   count once).
 - <a id="rule-E13.purged-list"></a>`purged`: what went, what expired included. Each artifact by its kind, its board's names as
-  stored (absent parts left out; a format-1 artifact's board has none) and its name; an export
+  stored (absent parts left out) and its name; an export
   with `serial: ""`. Nothing went: both lists empty.
 - <a id="rule-E13.to-delete-scope"></a>`to_delete`: in the project's own declared storages, this project's blobs nothing references
   now, keyed by `store_id` written as a decimal string (7.3): for each storage exactly what S3
@@ -1988,11 +1987,12 @@ request's form (2.13, step 5). Any other parameter: `400 bad_request` (2.11).
 <a id="rule-L1.list"></a><a id="rule-L1.light"></a>Answer: `{"items": [LibraryItem without manifest]}`: every kind (or the one asked), every id with
 every version, in one answer. <a id="rule-L1.order"></a>Ordered by kind, then id (by code point), then publication, oldest
 first (the order the server took them). <a id="rule-L1.kind-order"></a>The kinds go by their names' code points too, not by 5.16's table:
-`bundle`, `capability`, `config`, `export`, `package`, `report`, `skill`, `tool`, `wizard`. <a id="rule-L1.kind-400"></a>A `kind` that is none of 5.16's: `400 bad_request`.
+`bundle`, `capability`, `config`, `export`, `package`, `report`, `report_tool`, `skill`, `tool`, `wizard`, `wording`. <a id="rule-L1.kind-400"></a>A `kind` that is none of 5.16's: `400 bad_request`.
 
 #### L2 · `GET /library/{kind}/{id}/{version}?have=…` · `POST …/{version}/read`
 
-<a id="rule-L2.item"></a>Answer: one LibraryItem with its manifest + its archive's part. Not held: `404 not_found`.
+<a id="rule-L2.item"></a>Answer: one LibraryItem <a id="rule-L2.manifest"></a>with its manifest + its archive's part. Not held: `404 not_found`.
+<a id="rule-L2.read-twin"></a>`POST …/{version}/read` answers exactly as the GET, for every kind.
 
 #### L3 · `POST /library/{kind}`
 
@@ -2001,7 +2001,7 @@ part of the same `multipart/form-data` request (over 1 MiB: B1 first, owner `lib
 
 - Role: `bench` for an item with `contains_code: false`; `publisher` for any item. Otherwise
   `403 forbidden`.
-- `contains_code: false` for `capability`, `wizard`, `tool` or `package`: `400 bad_request`.
+- `contains_code: false` for `capability`, `wizard`, `tool`, `package` or `report_tool`: `400 bad_request`.
 - Same `<id>@<version>` and same `content_sha256`: `already`. Other content: `409
   version_exists`. A case-only twin: `409 exists`.
 
@@ -2304,8 +2304,9 @@ hold:
 
 ### 8.2 Run the Procedo server conformance kit against your server
 
-The **Procedo server conformance kit** (`procedo_server_kit-<version>.zip`) checks your server
-against this contract. It holds:
+The **Procedo server conformance kit** (`procedo_server_kit-<version>-<build>.zip`, the build
+being the 12 hex digits of the commit it was built from) checks your server against this
+contract. It holds:
 
 - the store-then-read-back suites of 8.1, for projects, the library and the evidence, run by
   the app's own API client (shipped in the kit, unchanged), so they check exactly what the app
@@ -2336,6 +2337,7 @@ itself: run that first, it should all pass.
    | `PROCEDO_KIT_SERVER` | Your base address, as a user types it: `https://serve.com/testprocedure/` |
    | `PROCEDO_KIT_BENCH_TOKEN` | The bench login's token |
    | `PROCEDO_KIT_MANAGER_TOKEN` | The manager login's token |
+   | `PROCEDO_KIT_IMPORTER_TOKEN` | Optional: a login with the role `importer` (6.7), on a server listing `import`; unset, the import's cases are skipped |
    | `PROCEDO_KIT_CA_BUNDLE` | Optional: the CA bundle (PEM) that signs your certificate |
 
    ```
@@ -2373,7 +2375,8 @@ board: the kit says so once as it starts ("this server registers its boards and 
 the cases that need a fresh board are skipped") and skips those cases with that reason, whatever
 token is set. The kit needs imports to check such a server fully.
 
-The kit's `README.md` has the details: how to read a failure, the cases skipped against your
+The kit's `README.md` has the details: its other optional variables (a mover login, a bench-only
+login, a project of registered boards), how to read a failure, the cases skipped against your
 server, and the checks to make by hand (HTTPS, `Retry-After`, names holding `/`, `#` or `+` in
 a path or a query, your own refusals, the path prefix behind your real proxy, the proxy
 streaming uploads).

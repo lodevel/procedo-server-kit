@@ -8,7 +8,9 @@ sync, the uploads to one server):
   only when it is unexpected (an expected kind, :data:`EXPECTED`, a refusal of
   :data:`EXPECTED_CODES`, or an operating-system error, says all in its message); every kind and
   message seen is kept until the subject works again, so two failures that alternate are two
-  errors, not one per try;
+  errors, not one per try; a kind its subject only waits through (``Repeats(waits=…)``: the
+  outbox's uploads stay on this PC, a project's working copy goes on offline) is a WARNING
+  instead, so the footer counts no error for it;
 * the same failure again is an INFO, ``still failing, N tries since 14:02``, at most once
   every :data:`EVERY_S`;
 * the first success after failures is an INFO, ``works again after N failures``.
@@ -27,6 +29,8 @@ from .evidence_store import EvidenceError
 
 #: The kinds a failure is expected to have: its message says it all, no traceback.
 EXPECTED = frozenset({"unreachable", "denied", "timeout", "not_found", "cancelled"})
+#: The kinds of a store the network did not answer for (gone, too slow, its lock held).
+NO_ANSWER = frozenset({"unreachable", "timeout"})
 #: Refusals the app makes itself and words in full (a push while a pull is owed).
 EXPECTED_CODES = frozenset({"pull_owed"})
 #: How often a failure that goes on is said again (seconds).
@@ -50,16 +54,18 @@ def expected(error: BaseException) -> bool:
 
 
 class Repeats:
-    """The failures of each subject, as they repeat."""
+    """The failures of each subject, as they repeat; *waits*: the kinds its subjects only wait
+    through (said as a WARNING)."""
 
     def __init__(
         self,
         log: logging.Logger,
         *,
+        waits: frozenset[str] = frozenset(),
         every_s: float = EVERY_S,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self.log, self.every_s, self.clock = log, every_s, clock
+        self.log, self.waits, self.every_s, self.clock = log, waits, every_s, clock
         self._lock = threading.Lock()
         self._outages: dict[str, _Outage] = {}
 
@@ -79,7 +85,9 @@ class Repeats:
                 outage.tries += 1
                 if not first and now - outage.said_at >= self.every_s:
                     outage.said_at, again = now, outage
-        if first:
+        if first and isinstance(error, EvidenceError) and error.kind in self.waits:
+            self.log.warning("%s", said)
+        elif first:
             self.log.error("%s", said, exc_info=None if expected(error) else error)
         elif again is not None:
             self.log.info(

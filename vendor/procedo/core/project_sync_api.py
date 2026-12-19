@@ -48,6 +48,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import (
+    atomic_write,
     project_intents,
     project_local_state,
     project_origin,
@@ -79,10 +80,9 @@ from .project_sync_plan import (
     DELETE_REMOTE,
     DOWNLOAD,
     UPLOAD,
-    plan,
 )
 from .project_sync_report import SyncReport
-from .project_sync_scan import local_now, local_path
+from .project_sync_scan import local_now, local_path, outgoing, require_config
 from .project_sync_transfer import part_of, record
 from .project_sync_trash import move_aside
 
@@ -153,13 +153,12 @@ def _pull(
     origin.needs_pull = True  # until THIS pull finishes, a push would be blind
     project_origin.save(origin, working_copy)
     refused: list = []
-    local, bundle_here = steps.scan(working_copy, refused)
-    budget = project_sync._budget(working_copy)
+    local, bundle_here = steps.scan(working_copy, refused, origin.files)
     read = read or steps.read(source, origin, ctx)
-    made = plan(local, read.listing, origin.files, path_budget=budget)
+    made = project_sync.planned(working_copy, local, read.listing, origin, refused)
     if steps.needs_whole(read, made):
         read = steps.whole(source, origin, ctx)
-        made = plan(local, read.listing, origin.files, path_budget=budget)
+        made = project_sync.planned(working_copy, local, read.listing, origin, refused)
     project_sync._refuse_identity_change(made, working_copy, origin)
     report = project_sync._seed(made)
     report.refused.extend((r.path, f"{r.side}: {r.why}") for r in refused)
@@ -231,10 +230,10 @@ def push(
         project_sync._refuse_blind_push(working_copy, origin)
         started = time.time()
         refused: list = []
-        local, bundle_here = steps.scan(working_copy, refused)
+        local, bundle_here = steps.scan(working_copy, refused, origin.files)
         as_listed = {rel: row.server for rel, row in origin.files.items()}
         made = project_sync._without_conflicts(
-            plan(local, as_listed, origin.files, path_budget=project_sync._budget(working_copy)),
+            project_sync.planned(working_copy, local, as_listed, origin, refused),
             origin,
         )
         project_sync._refuse_identity_change(made, working_copy, origin)
@@ -372,7 +371,8 @@ def publish(
             )
         refused: list = []
         local, bundle_here = steps.scan(working_copy, refused)
-        files = {rel: local_path(working_copy, rel).read_bytes() for rel in local}
+        require_config(local, refused)
+        files = {rel: outgoing(rel, local_path(working_copy, rel).read_bytes()) for rel in local}
         bundle = steps.bundle_files(working_copy, bundle_here) or None
         report = SyncReport(refused=[(r.path, f"{r.side}: {r.why}") for r in refused])
         if bundle and (why := steps.unsendable(bundle)):
@@ -384,6 +384,9 @@ def publish(
         made = source.create_project(PurePosixPath(base).name, files, bundle, ctx)
         if made.project_id != project_id:
             raise EvidenceError("foreign", f"The server answered for project {made.project_id}.")
+        there = {name_key(p): p for p in made.files}
+        if name_key(CONFIG_FILE) not in there:
+            raise EvidenceError("corrupt", f"The server did not keep {CONFIG_FILE}: publish again.")
         _import_releases(releases, source, project_id, ctx)
         origin = Origin(
             backend=backend,
@@ -395,7 +398,6 @@ def publish(
             listing={p: steps.server_version(r) for p, r in made.files.items()},
             stores=steps.stores_of(made.files.values()),
         )
-        there = {name_key(p): p for p in made.files}
         for rel, stamp in local.items():
             path = there.get(name_key(rel))
             if path is not None:
@@ -542,7 +544,7 @@ def resolve(
         for rel in sorted(set(paths)):
             check_cancel(ctx)
             asked = origin.conflicts.get(rel)
-            why = (answerable(rel) if rel != steps.BUNDLE else "") or (
+            why = (answerable(rel, working_copy) if rel != steps.BUNDLE else "") or (
                 "" if asked is not None else "no pass has found it in conflict"
             )
             done = ""
@@ -613,9 +615,8 @@ class _Answer:
                 return "", DELETE_REMOTE
             item = steps.Sent(Delete(rel, replaces), None)
         else:
-            item = steps.Sent(
-                Write(rel, local_path(self.working_copy, rel).read_bytes(), replaces), here
-            )
+            data = outgoing(rel, local_path(self.working_copy, rel).read_bytes())
+            item = steps.Sent(Write(rel, data, replaces), here)
         return self._send(item, DELETE_REMOTE if here is None else UPLOAD)
 
     def _send(self, item: steps.Sent, done: str) -> tuple[str, str]:
@@ -738,7 +739,7 @@ def rename_test(
                 )
         tests = working_copy / TESTS_DIR
         try:
-            (tests / old).rename(tests / new)
+            atomic_write.rename_folder(tests / old, tests / new)
         except OSError as exc:
             if moved:
                 _take_back(source, origin.project_id, old, new, moved, exc)

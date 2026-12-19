@@ -20,25 +20,33 @@ What the owner approved on 2026-11-09 (``server_users_mockup.html`` §3):
   certificate. Python's text goes to the log once per change (``evidence_http``). Studio keeps
   no server settings and says where they are instead (:func:`in_settings_app`).
 
-Qt-free. :func:`this_pc` looks at the settings file and :func:`certificate_names` makes a
-handshake: both on a worker, as every call of the transport is. The window's thread reads the
-copy kept in memory (:func:`kept`, :func:`kept_name`), never the file.
+Qt-free. :func:`this_pc`, :func:`kept` and :func:`kept_name` read this PC's servers from the
+settings copy kept in memory, never the file; :func:`certificate_names` makes a handshake, on a
+worker, as every call of the transport is.
 """
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import socket
 import ssl
 import threading
 import urllib.request
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 from urllib.parse import urlsplit
 
-from .evidence_store import REGISTRY, ParamSpec, credential_key
+from .evidence_store import (
+    REGISTRY,
+    EvidenceError,
+    ParamSpec,
+    StorageFailure,
+    credential_key,
+    endpoint_identity,
+)
 
 log = logging.getLogger(__name__)
 #: The declared param of the switch (the web server's ``PARAMS``).
@@ -72,10 +80,14 @@ _CERT_CODES = {
     62: "name",  # hostname mismatch
     64: "name",  # IP address mismatch
 }
+#: The codes of a certificate whose authority this PC does not trust: a CA bundle answers them.
+UNTRUSTED_CODES = frozenset(
+    c for c, why in _CERT_CODES.items() if why in ("self_signed", "untrusted")
+)
 #: What to do about a certificate not trusted, or made out to another name, as Bench says it.
 UNTRUSTED_FIX = (
-    "Give the server's CA bundle under Advanced connection settings, or, only to try this "
-    "server, turn on Accept any certificate there."
+    "Give the server's CA bundle under Advanced connection settings and click Save sign-in, or, "
+    "only to try this server, turn on Accept any certificate there."
 )
 NAME_FIX = (
     "Type the name the certificate carries in Server address, or, only to try this server, "
@@ -83,7 +95,7 @@ NAME_FIX = (
 )
 _STUDIO_FIX = {
     UNTRUSTED_FIX: "Its settings are in Procedo Bench: File › Settings… › Server › Advanced "
-    "connection settings (CA bundle, or Accept any certificate).",
+    "connection settings (CA bundle, then Save sign-in, or Accept any certificate).",
     NAME_FIX: "Its settings are in Procedo Bench: File › Settings… › Server (Server address, "
     "or Accept any certificate under Advanced connection settings).",
 }
@@ -107,108 +119,69 @@ def declares(backend: str) -> bool:
     return any(p.key == ANY_CERTIFICATE for p in getattr(REGISTRY.get(backend), "PARAMS", ()))
 
 
+def _on(params: dict[str, Any], key: str, default: bool) -> bool:
+    """The switch *key* as every store reads it (:func:`evidence_remote_cache.flag`); one neither
+    ``on`` nor ``off`` reads as off here: the entry is refused, it connects to nothing."""
+    from .evidence_remote_cache import flag
+
+    try:
+        return flag(params, key, default)
+    except EvidenceError:
+        return False
+
+
 def entry_on(spec: dict[str, Any]) -> bool:
     """Whether a server entry (Settings ▸ Server's) has the switch on and in force: a backend
     that declares it, the entry's own TLS on and plain HTTP off, the value exactly ``on``. A
     value left ``on`` while TLS is off (greyed) counts for nothing."""
-    from .evidence_remote_cache import flag  # the reading of TLS every store uses
-
     params = spec.get("params") or {}
     if not declares(str(spec.get("backend", ""))):
         return False
-    if not flag(params, "tls", True) or flag(params, "insecure", False):
+    if not _on(params, "tls", True) or _on(params, "insecure", False):
         return False
     return is_on(params.get(ANY_CERTIFICATE))
 
 
-class _Kept:
-    """This PC's choices as last read: ``{identity: on}`` and the servers' names, with the
-    settings file's stamp they were read at. ``lock`` guards these fields (in memory only:
-    the window's thread takes it); ``reading`` is held by the one worker re-reading the file,
-    from the stamp it saw to the stamp it stores, so two re-reads across a Save never leave
-    the old choices under the new stamp. ``generation`` counts what this process saved."""
-
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.reading = threading.Lock()
-        self.stamp: tuple[int, int] | None = None
-        self.generation = 0
-        self.choices: dict[str, bool] = {}
-        self.names: dict[str, str] = {}
-
-
-_KEPT = _Kept()
 _TRIAL = threading.local()
 
 
-def _stamp() -> tuple[int, int] | None:
-    from . import app_settings
+def _choices() -> tuple[dict[str, bool], dict[str, str]]:
+    """This PC's choices ``{identity: on}`` and its servers' names, from its saved servers: the
+    settings copy kept in memory (``app_settings``), which follows a Save here at once and one
+    made by another process at the watch's next look. No file is read."""
+    from .server_settings import servers  # this PC's servers: above this module
 
-    try:
-        found = os.stat(app_settings.get_app_settings_file())
-    except OSError:
-        return None
-    return (found.st_mtime_ns, found.st_size)
-
-
-def _choices_of(servers: Iterable[Any]) -> tuple[dict[str, bool], dict[str, str]]:
     choices: dict[str, bool] = {}
     names: dict[str, str] = {}
-    for server in servers:
-        key = credential_key(server.spec)
+    for server in servers():
+        ours = declares(server.backend)  # known by its identity, as its connections ask
+        key = endpoint_identity(server.spec) if ours else credential_key(server.spec)
         if not key:
             continue
         names.setdefault(key, server.name)
-        if declares(server.backend):  # two entries on one address: on only if both say so
+        if ours:  # two entries on one address: on only if both say so
             choices[key] = choices.get(key, True) and entry_on(server.spec)
     return choices, names
 
 
-def remember(servers: Iterable[Any]) -> None:
-    """Keep *servers* (``server_settings.Server``) as this PC's choices: called once they are
-    saved, so the next connection, in this process, follows at once. In memory only (the
-    window's thread calls it): the next worker reads the file again to take its stamp."""
-    choices, names = _choices_of(servers)
-    with _KEPT.lock:
-        _KEPT.choices, _KEPT.names = choices, names
-        _KEPT.stamp, _KEPT.generation = None, _KEPT.generation + 1
-
-
 def this_pc(identity: str) -> bool:
     """Whether this PC accepts any certificate from the server *identity* names, as its saved
-    servers say NOW (the settings file read again when it changed): what a connection asks
-    before each call. On a worker. Settings' own check tries its typed value (:func:`trying`).
-
-    One worker re-reads at a time (``reading``), and what it read is kept only when the file
-    did not change while it read and nothing was saved here meanwhile; otherwise the next call
-    reads again, so an old choice is never kept under a newer stamp."""
+    servers say now: what a connection asks before each call. Settings' own check tries its
+    typed value (:func:`trying`)."""
     trial = getattr(_TRIAL, "choices", {})
     if identity in trial:
         return trial[identity]
-    if _stamp() != _KEPT.stamp:
-        from .server_settings import servers  # this PC's servers: above this module
-
-        with _KEPT.reading:
-            before = _stamp()
-            with _KEPT.lock:
-                current, generation = before == _KEPT.stamp, _KEPT.generation
-            if not current:
-                choices, names = _choices_of(servers())
-                unmoved = _stamp() == before  # (no file is touched under ``lock``)
-                with _KEPT.lock:
-                    if unmoved and _KEPT.generation == generation:
-                        _KEPT.choices, _KEPT.names, _KEPT.stamp = choices, names, before
     return kept(identity)
 
 
 def kept(identity: str) -> bool:
-    """:func:`this_pc` from the copy in memory, never the file: what the window's thread asks."""
-    return bool(identity) and _KEPT.choices.get(identity, False)
+    """:func:`this_pc` without a value Settings is trying: what the window's thread asks."""
+    return bool(identity) and _choices()[0].get(identity, False)
 
 
 def kept_name(identity: str) -> str:
-    """The name of this PC's server *identity* names, from the copy in memory (``""``)."""
-    return _KEPT.names.get(identity, "")
+    """The name of this PC's server *identity* names (``""``)."""
+    return _choices()[1].get(identity, "")
 
 
 @contextmanager
@@ -230,7 +203,7 @@ def tried(spec: dict[str, Any], fn: Callable[..., Any]) -> Callable[..., Any]:
     holds = ANY_CERTIFICATE in (spec.get("params") or {})
     if not holds or not declares(str(spec.get("backend", ""))):
         return fn
-    key, choice = credential_key(spec), entry_on(spec)
+    key, choice = endpoint_identity(spec), entry_on(spec)
 
     def run(*args: Any, **kwargs: Any) -> Any:
         with trying(key, choice):
@@ -246,11 +219,9 @@ def unchecked(spec: dict[str, Any]) -> bool:
     params = spec.get("params") or {}
     if ANY_CERTIFICATE in params:
         return entry_on(spec)
-    from .evidence_remote_cache import flag
-
-    if not declares(str(spec.get("backend", ""))) or not flag(params, "tls", True):
+    if not declares(str(spec.get("backend", ""))) or not _on(params, "tls", True):
         return False
-    return kept(credential_key(spec))
+    return kept(endpoint_identity(spec))
 
 
 def without_choice(params: dict[str, Any]) -> dict[str, Any]:
@@ -370,18 +341,62 @@ def rejected(
 
 def verified_context(ca_bundle: str = "") -> ssl.SSLContext:
     """The server's chain checked against *ca_bundle* (or the system's store when empty, which
-    on Windows includes the Windows certificate store) and its name against the host."""
-    context = ssl.create_default_context(cafile=ca_bundle or None)
-    context.check_hostname = True
-    context.verify_mode = ssl.CERT_REQUIRED
+    on Windows includes the Windows certificate store) and its name against the host. Built
+    once per bundle (:func:`_context`): shared, never to be changed by a caller."""
+    return _context(ca_bundle, _bundle_stamp(ca_bundle), check_name=True)
+
+
+def chain_context(ca_bundle: str = "") -> ssl.SSLContext:
+    """:func:`verified_context` that checks the chain but not the name: the handshake that
+    reads the names a certificate made out to another name carries. Shared, as it is."""
+    return _context(ca_bundle, _bundle_stamp(ca_bundle), check_name=False)
+
+
+@functools.cache
+def unchecked_context() -> ssl.SSLContext:
+    """TLS that checks no certificate and no name: Accept any certificate. Built once, shared;
+    it loads no certificate at all (it trusts none), so it never reads the Windows store."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
     return context
 
 
-def unchecked_context() -> ssl.SSLContext:
-    """TLS that checks no certificate and no name: Accept any certificate."""
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+def warm_contexts() -> None:
+    """Build the shared system contexts now (on a worker, at start-up): their one read of the
+    Windows store then never lands on a check the user is waiting for."""
+    verified_context()
+    chain_context()
+
+
+def _bundle_stamp(ca_bundle: str) -> int:
+    """When *ca_bundle* last changed (``0``: none named): a bundle fixed on disk is read again."""
+    try:
+        return os.stat(ca_bundle).st_mtime_ns if ca_bundle else 0
+    except OSError as exc:
+        raise _unread(ca_bundle, exc) from exc
+
+
+def _unread(ca_bundle: str, exc: OSError) -> StorageFailure:
+    """A CA bundle that cannot be read, in words: before the network, so uploads wait."""
+    missing = isinstance(exc, FileNotFoundError)
+    why = "is not on this PC" if missing else f"cannot be read: {exc.strerror or exc}"
+    return StorageFailure("unreachable", "settings", f"The CA bundle {ca_bundle} {why}.")
+
+
+@functools.cache
+def _context(ca_bundle: str, _stamp: int, *, check_name: bool) -> ssl.SSLContext:
+    """A verified context, built once per bundle and stamp. Building one loads the system's
+    certificates — on Windows the whole Windows store, in C, holding the GIL for about 200 ms:
+    every TLS connect (FTPS, the database, the web server) building its own stalled the window
+    that long, whatever thread connected. A certificate added to the Windows store meanwhile is
+    trusted from the next start."""
+    try:
+        context = ssl.create_default_context(cafile=ca_bundle or None)
+    except OSError as exc:  # an ssl.SSLError too: a file that holds no certificate
+        raise _unread(ca_bundle, exc) from exc
+    context.check_hostname = check_name
+    context.verify_mode = ssl.CERT_REQUIRED
     return context
 
 
@@ -394,8 +409,7 @@ def certificate_names(endpoint: Any, host: str, port: int) -> list[str]:
     if not _direct(endpoint, host):
         return []
     try:
-        context = verified_context(endpoint.ca_bundle)
-        context.check_hostname = False
+        context = chain_context(endpoint.ca_bundle)
         timeout = min(endpoint.timeout_s, NAMES_TIMEOUT_S)
         with socket.create_connection((host, port), timeout=timeout) as raw:
             with context.wrap_socket(raw, server_hostname=host) as tls:
@@ -452,56 +466,48 @@ def got_through(identity: str) -> None:
 
 
 class Openers:
-    """Which opener a call to one server goes out with: the one for this PC's choice NOW
-    (:func:`this_pc`), asked before each call, so a Save reaches the next call both ways.
+    """Which opener a call to one server goes out with: the one for the connection its token was
+    saved for and for this PC's choice NOW (:func:`this_pc`), asked before each call, so a Save
+    reaches the next call both ways.
 
-    One opener, with its own pool of kept connections, per choice: a call that wants its
-    certificate checked is never handed one built, or a connection opened, without the check,
-    whatever another thread asks at the same moment. The choice and its opener are taken
-    together under one lock, and the other choice's opener is dropped with its connections
-    when the choice changes. *build* makes an opener from a TLS context and a pool (the
-    transport's own, ``evidence_http``)."""
+    One opener, with its own pool of kept connections, per choice, CA bundle and proxy: a call
+    that wants its certificate checked is never handed one built, or a connection opened, without
+    the check, whatever another thread asks at the same moment. The opener is taken under one
+    lock, and the others are dropped with their connections when one of the three changes.
+    *build* makes an opener from a TLS context, a pool and a proxy (the transport's own,
+    ``evidence_http``)."""
 
-    def __init__(
-        self, identity: str, tls: bool, ca_bundle: str, build: Callable[[ssl.SSLContext, Any], Any]
-    ) -> None:
-        self.identity, self.tls, self.ca_bundle, self._build = identity, tls, ca_bundle, build
+    def __init__(self, endpoint: Any, build: Callable[[ssl.SSLContext, Any, str], Any]) -> None:
+        self.endpoint, self._build = endpoint, build
         self._lock = threading.Lock()
-        self._built: dict[bool, tuple[Any, Any]] = {}
+        self._built: dict[tuple[bool, str, str], tuple[Any, Any]] = {}
         self._last = threading.local()
-        self._pair(False)  # the checked one at once: a CA bundle that cannot be read says so now
 
-    def _pair(self, unchecked: bool) -> tuple[Any, Any]:
+    def opener(self, endpoint: Any = None) -> Any:
+        """The opener for this call over *endpoint* (``None``: as the entry says), on its worker;
+        this thread's :attr:`unchecked` says which."""
         from .http_keepalive import Pool
 
-        pair = self._built.get(unchecked)
-        if pair is None:
-            context = unchecked_context() if unchecked else verified_context(self.ca_bundle)
-            pool = Pool()
-            pair = self._built[unchecked] = (self._build(context, pool), pool)
-        return pair
-
-    def opener(self) -> Any:
-        """The opener for this call, on its worker; this thread's :attr:`unchecked` says which."""
-        want = self.tls and this_pc(self.identity)
+        endpoint = endpoint or self.endpoint
+        unchecked = endpoint.tls and this_pc(endpoint.identity)
+        ca_bundle = endpoint.ca_bundle if endpoint.tls else ""  # plain HTTP checks nothing
+        want = (unchecked, ca_bundle, endpoint.proxy.strip())
         with self._lock:
-            opener = self._pair(want)[0]
-            dropped = self._built.pop(not want, None)
-        if dropped is not None:
-            dropped[1].close()  # no connection opened under the other choice is reused
-        self._last.unchecked = want
+            if want not in self._built:
+                context = unchecked_context() if unchecked else verified_context(want[1])
+                pool = Pool()
+                self._built[want] = (self._build(context, pool, want[2]), pool)
+            opener = self._built[want][0]
+            dropped = [self._built.pop(key)[1] for key in list(self._built) if key != want]
+        for pool in dropped:
+            pool.close()  # no connection opened otherwise is reused
+        self._last.unchecked = unchecked
         return opener
 
     @property
     def unchecked(self) -> bool:
         """Whether this thread's last call went out checking no certificate."""
         return bool(getattr(self._last, "unchecked", False))
-
-    @property
-    def pool(self) -> Any:
-        """The kept connections of the checked opener (else the unchecked one's)."""
-        with self._lock:
-            return (self._built.get(False) or self._built[True])[1]
 
     def close(self) -> None:
         with self._lock:

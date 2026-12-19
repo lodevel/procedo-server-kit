@@ -273,9 +273,9 @@ def format_version(obj: dict, what: str, known: int) -> int:
     value = obj.get("format_version")
     if not is_int(value):
         raise bad_request(f"The {what} needs format_version as an integer of at least 1.")
-    if value < 1 or value > known:
+    if value != known:
         raise bad_request(
-            f"This {what} is format {value}; this server reads format {known} and older.",
+            f"This {what} is format {value}; this server reads format {known}.",
             **(
                 {}
                 if faults.on("2.8.format-version-400")
@@ -297,29 +297,21 @@ def import_flag(body: dict) -> bool:
 # ---- Objects ------------------------------------------------------------------------------
 
 
-def validate_run(run: dict, *, lot_ok: bool = False) -> int:
-    """A Run as E1 receives it (§4.5–§4.8). Returns its format_version. ``lot_ok``: a
-    format-2 run may send ``lot``, a fault."""
+def validate_run(run: dict) -> None:
+    """A Run as E1 receives it (§4.5–§4.8)."""
     where = "run"
-    version = format_version(run, "run", RUN_FORMAT)
+    format_version(run, "run", RUN_FORMAT)
     req_pattern(run, "run_id", where, RUN_ID, RUN_ID_SHAPE)
     opt_str(run, "project_id", where)
     opt_str(run, "project_name", where)
     check_board_name(req_str(run, "serial", where), "run's serial")
     for key in ("part_number", "board_revision"):
         value = opt_str(run, key, where)
-        if value is not None and version >= 2:
+        if value is not None:
             check_board_name(value, f"run's {key}")
-        elif value == "":
-            raise bad_request(f'The run\'s {key} is ""; leave it out for "none".')
     req_str(run, "test", where, empty=False)
     req_pattern(run, "test_id", where, TEST_ID, "a lower-case UUID")
     opt_str(run, "firmware_version", where)
-    if version >= 2 and run.get("lot") is not None and not lot_ok:
-        raise bad_request(
-            "A format-2 run does not send lot: the lot is the board's (data_format.md §4.5)."
-        )
-    opt_str(run, "lot", where)
     string_values(run, "extra", where)
     opt_object(run, "bench_values", where)
     opt_time(run, "started", where)
@@ -351,7 +343,6 @@ def validate_run(run: dict, *, lot_ok: bool = False) -> int:
         if item["name"] in names:
             raise bad_request(f"The run lists the file {item['name']!r} twice.")
         names.add(item["name"])
-    return version
 
 
 def _validate_phases(phases: list) -> None:
@@ -418,12 +409,12 @@ def validate_file_ref(item: object, where: str) -> None:
 
 def validate_artifact(
     art: dict, *, blank_serial_ok: bool = False, info_optional: bool = False
-) -> int:
-    """An Artifact as E10 receives it (§4.10). Returns its format_version.
+) -> None:
+    """An Artifact as E10 receives it (§4.10).
     ``blank_serial_ok``: a report or draft may have serial ``""``, a fault; ``info_optional``:
     a report may come without its record, a fault."""
     where = "artifact"
-    version = format_version(art, "artifact", ARTIFACT_FORMAT)
+    format_version(art, "artifact", ARTIFACT_FORMAT)
     kind = art.get("kind")
     if kind not in ARTIFACT_KINDS:
         raise bad_request(f"The artifact's kind must be one of {', '.join(ARTIFACT_KINDS)}.")
@@ -465,7 +456,6 @@ def validate_artifact(
     else:
         req_int(art, "size", where)
         req_int(art, "store_id", where)
-    return version
 
 
 def validate_annotation_entry(entry: object, *, any_value: bool = False) -> None:

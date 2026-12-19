@@ -1,4 +1,4 @@
-"""The HTTPS transport to the web server: the endpoint, and one call on the wire.
+"""The HTTPS transport to the web server: one call on the wire.
 
 What every call of the JSON API (:mod:`evidence_api_http`) rides on, for the evidence, the
 projects and the library alike:
@@ -12,12 +12,9 @@ projects and the library alike:
   for ``invalid`` / ``corrupt`` / ``internal``, which have none.
 * **TLS is verified** unless this PC accepts any certificate from that server (which opener a
   call takes, and a refusal in words: :mod:`server_certificate`); plain HTTP is chosen
-  explicitly (``insecure``), and the two flags contradicting each other is refused first.
-* **Identity is one spelling of one server** (A.2, A.4 row 5): case, default port, trailing
-  slashes and an IPv6 literal all collapse, the scheme is the backend name so toggling
-  ``insecure`` never re-spells it, and the path prefix is part of it. It files the token and
-  routes durable outbox entries, so it must never move.
-* **No credential leaves in a URL, a log line or an error** (§6).
+  explicitly (``insecure``), and the two flags contradicting each other is refused first
+  (the endpoint, :mod:`evidence_api_entry`).
+* **No credential leaves in a URL, a log line or an error** (§6), and no redirect is followed.
 
 ``urllib`` from the stdlib, so no new dependency, its connections kept open and reused
 (:mod:`http_keepalive`). Qt-free.
@@ -33,19 +30,20 @@ import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin
 
 from . import http_keepalive, log_redact, server_log
-from .evidence_store import Absent, AuthRequired, EvidenceError
+from .evidence_api_entry import ApiEndpoint
+from .evidence_store import Absent, AuthRequired, EvidenceError, StorageFailure, signed
 from .evidence_tree import OperationScope, ScopeLocal, enter_scope
 from .server_certificate import Openers, got_through, refused
+from .web_address import API_PREFIX, address_only
 
 BLOCK = 1 << 16  # transfer block: the unit at which a transfer notices a cancel
-API_PREFIX = "api/v1"
 SIGNATURE = "x-bench-store"  # header name, lower-cased as the answers are read
 SIGNATURE_VALUE = "v1"
-_DEFAULT_PORTS = {"http": 80, "https": 443}
 
 #: The kinds a server may ECHO. ``foreign`` and ``cancelled`` are deliberately not
 #: here: the app concludes those itself (§5), and a server that could echo ``foreign``
@@ -94,6 +92,13 @@ class NotOurServer(ConnectionError):
     """
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Every redirect is an answer, never a second request."""
+
+    def redirect_request(self, *_args: Any, **_kw: Any) -> None:
+        return None
+
+
 def _as_error(kind: str, message: str) -> BaseException:
     """The kind as the exception the contract requires: ``evidence_store_fs.os_error``
     reads these ``OSError`` shapes back into the same kinds, so a failure keeps its
@@ -112,73 +117,6 @@ def _as_error(kind: str, message: str) -> BaseException:
     return EvidenceError(kind, message)
 
 
-# ---------------------------------------------------------------------------
-# The endpoint
-# ---------------------------------------------------------------------------
-
-
-def normalize_base(base_url: str) -> str:
-    """One spelling of one server address: ``https://serve.com/testprocedure/``.
-
-    Case, a default port, repeated and missing trailing slashes and an IPv6 literal
-    all collapse here, so three spellings are one identity and one credential.
-    Userinfo is DROPPED: a token pasted into the address would otherwise reach a log
-    line and the credential key. A base that already ends in ``/api/v1`` is refused
-    with that sentence rather than silently joined (§3.0).
-    """
-    raw = (base_url or "").strip()
-    if not raw:
-        raise EvidenceError("invalid", "the web backend needs a server address")
-    if "://" not in raw:
-        raw = "https://" + raw
-    parts = urlsplit(raw)
-    scheme = parts.scheme.lower()
-    if scheme not in _DEFAULT_PORTS:
-        raise EvidenceError("invalid", f"{base_url!r} is not an http:// or https:// address")
-    try:
-        host, port = parts.hostname, parts.port
-    except ValueError:
-        raise EvidenceError("invalid", f"{base_url!r} does not name a host and port") from None
-    if not host:
-        raise EvidenceError("invalid", f"{base_url!r} does not name a host")
-    host = f"[{host}]" if ":" in host else host
-    netloc = host if port in (None, _DEFAULT_PORTS[scheme]) else f"{host}:{port}"
-    prefix = "/".join(p for p in parts.path.split("/") if p)
-    if prefix.lower().endswith(f"{API_PREFIX}"):
-        raise EvidenceError(
-            "invalid",
-            f"the server address is the base, without /{API_PREFIX} — the app appends it: "
-            f"{base_url!r}",
-        )
-    return f"{scheme}://{netloc}/" + (f"{prefix}/" if prefix else "")
-
-
-@dataclass(frozen=True)
-class ApiEndpoint:
-    """Where the web server is: its base address and the transport's settings, no credential.
-    It has no folder: the server addresses a project by its id."""
-
-    base_url: str
-    tls: bool = True
-    insecure: bool = False
-    ca_bundle: str = ""
-    timeout_s: float = 30.0
-    proxy: str = ""  # "" = the system proxy, "direct" = bypass, else a proxy URL
-
-    @property
-    def base(self) -> str:
-        return normalize_base(self.base_url)
-
-    @property
-    def identity(self) -> str:
-        """The stable, printable key that files this server's token and routes the outbox
-        entries and keys the caches: the normalized address and its path prefix — NEVER the
-        token (A.2). The scheme is the backend name, so toggling ``insecure`` cannot re-spell
-        it and orphan a pending upload."""
-        parts = urlsplit(self.base)
-        return f"http://{parts.netloc}/{parts.path.strip('/')}"
-
-
 #: credential key -> (user, token), the same injected shape the FTPS tree takes; the
 #: user rides back with the secret rather than being declared in a project's config.
 Credentials = Callable[[str], tuple[str, str]]
@@ -189,6 +127,8 @@ class _Answer:
     status: int
     headers: dict[str, str]
     body: bytes
+    #: The call's token taken out of a text of the server's, for a person or the log.
+    hide: Callable[[str], str] = str
 
 
 # ---------------------------------------------------------------------------
@@ -208,9 +148,8 @@ class _Wire:
         self.requests = 0  # what a cost pin counts
         self._info: dict[str, Any] | None = None
         self._local = ScopeLocal()
-        self._check_flags()
         #: Which opener a call takes: this PC's choice for this server, asked before each one.
-        self.openers = Openers(self.identity, endpoint.tls, endpoint.ca_bundle, self._opener)
+        self.openers = Openers(self.endpoint, self._opener)
 
     @property
     def scope(self) -> OperationScope | None:
@@ -226,34 +165,10 @@ class _Wire:
 
     # -- transport ------------------------------------------------------------------
 
-    def _check_flags(self) -> None:
-        """``insecure`` means plain HTTP and nothing else, and the two flags contradict each
-        other in BOTH directions, refused here and not at the first upload, the run over."""
-        if self.endpoint.tls and self.endpoint.insecure:
-            raise EvidenceError(
-                "invalid",
-                "TLS and plain HTTP are both on, which cannot both be true: turn TLS "
-                "off to accept sending the token and all evidence in clear, or clear "
-                "plain HTTP to keep the connection encrypted",
-            )
-        if not self.endpoint.tls and not self.endpoint.insecure:
-            raise EvidenceError(
-                "invalid",
-                "TLS is off but plain HTTP is not asked for: plain HTTP sends the token "
-                "and all evidence in clear, and must be chosen explicitly",
-            )
-        scheme = urlsplit(self.base).scheme
-        if self.endpoint.insecure != (scheme == "http"):
-            raise EvidenceError(
-                "invalid",
-                f"the address is {scheme}:// but plain HTTP is "
-                f"{'not ' if self.endpoint.insecure else ''}asked for",
-            )
-
-    def _opener(self, context: ssl.SSLContext, pool: Any) -> urllib.request.OpenerDirector:
+    @staticmethod
+    def _opener(context: ssl.SSLContext, pool: Any, proxy: str) -> urllib.request.OpenerDirector:
         """One opener: *context* (the TLS :class:`server_certificate.Openers` chose), the
-        connections kept in *pool*, and the proxy from the field, never from the environment."""
-        proxy = self.endpoint.proxy.strip()
+        connections kept in *pool*, and the proxy from the settings, never from the environment."""
         if proxy.lower() == "direct":
             handler: urllib.request.BaseHandler = urllib.request.ProxyHandler({})
         elif proxy:
@@ -264,13 +179,25 @@ class _Wire:
             http_keepalive.KeepAliveHTTPSHandler(pool, context),
             http_keepalive.KeepAliveHTTPHandler(pool),
             handler,
+            _NoRedirect(),
         )
 
-    def _token(self) -> tuple[str, str]:
-        """``(user, token)`` for this endpoint, from the injected lookup alone."""
-        if self.credentials is None:
-            return "", ""
-        return self.credentials(self.identity)
+    def _signed(self, given: str | None) -> tuple[str, ApiEndpoint]:
+        """The token a call carries (*given*: a manager's, for that call alone; else the one the
+        injected lookup has for this server) and the endpoint it goes out over: the saved
+        sign-in's connection. A manager's token without one is refused: nothing says how it may
+        travel."""
+        _user, saved, endpoint = signed(self.credentials, self.endpoint)
+        if not saved:
+            elsewhere = _elsewhere(self.base) if self.credentials is not None else ""
+            if given or elsewhere:
+                raise StorageFailure(
+                    "auth",
+                    "no_sign_in",
+                    f"No sign-in is saved on this PC for {self.base}.{elsewhere or _ADD_SIGN_IN}",
+                )
+        endpoint.check_flags()
+        return saved if given is None else given, endpoint
 
     def request(
         self,
@@ -280,7 +207,7 @@ class _Wire:
         body: bytes | None = None,
         headers: dict[str, str] | None = None,
         allow: tuple[int, ...] = (),
-        authenticate: bool = True,
+        token: str | None = None,
         what: str = "",
         sink: Callable[[bytes], object] | None = None,
     ) -> _Answer:
@@ -290,28 +217,30 @@ class _Wire:
         what came before a broken connection is kept, and a download resumes from it."""
         self.check_cancel(what or url)
         sending = dict(headers or {})
-        if authenticate:
-            token = self._token()[1]
-            if token:
-                sending["Authorization"] = f"Bearer {token}"
+        bearer, endpoint = self._signed(token)
+        if bearer:
+            sending["Authorization"] = f"Bearer {bearer}"
         if body is not None:
             sending["Content-Length"] = str(len(body))
+        hide = partial(log_redact.hide, secret=bearer)  # wherever this server repeats the token
         request = urllib.request.Request(url, data=body, headers=sending, method=method)
         self.requests += 1
-        opener = self.openers.opener()
+        opener = self.openers.opener(endpoint)
         with server_log.http(method, url, self.base) as call:  # never a header, never a body
             try:
                 with opener.open(request, timeout=self.endpoint.timeout_s) as response:
-                    head = (response.status, _lower(response.headers.items()))
-                    answer = _Answer(*head, self._read(response, sink))
+                    head = (response.status, _headers(response.headers, hide))
+                    answer = _Answer(*head, self._read(response, sink), hide)
             except urllib.error.HTTPError as exc:
-                answer = _Answer(exc.code, _lower(exc.headers.items()), exc.read())
+                answer = _Answer(exc.code, _headers(exc.headers, hide), exc.read(), hide)
             except EvidenceError:
                 raise
             except Exception as exc:  # every transport failure leaves as an OSError
-                raise _transport_error(exc, what or url, self) from exc
+                raise _transport_error(exc, what or url, self, endpoint, hide) from None
             call.answered(answer.status, answer.headers)
         got_through(self.identity)
+        if answer.status in _REDIRECTS:
+            raise _redirected(self.base, url, answer.headers.get("location", ""), hide)
         self._verify_signature(answer, what or url)
         if answer.status >= 400 and answer.status not in allow:
             raise _refusal(answer, what or url)
@@ -356,7 +285,7 @@ class _Wire:
         """``/info`` (§3.1), read once per wire: what this server will and will not do."""
         if self._info is None:
             answer = self.request("GET", self.api("info"), what="/info")
-            self._info = _json_object(answer.body)
+            self._info = shown_info(_json_object(answer.body), answer.hide)
         return self._info
 
     def read_info(self) -> dict[str, Any] | None:
@@ -369,8 +298,26 @@ class _Wire:
 # ---------------------------------------------------------------------------
 
 
-def _lower(items: Any) -> dict[str, str]:
-    return {str(k).lower(): str(v) for k, v in items}
+def _headers(sent: Any, hide: Callable[[str], str]) -> dict[str, str]:
+    """An answer's headers, lower-cased; the one shown and logged without the token."""
+    found = {str(k).lower(): str(v) for k, v in sent.items()}
+    if "x-request-id" in found:
+        found["x-request-id"] = hide(found["x-request-id"])
+    return found
+
+
+def shown_info(info: dict[str, Any], hide: Callable[[str], str]) -> dict[str, Any]:
+    """``/info`` with the token out of what is only shown of it: the user's name and the API
+    versions. The roles decide what may be done: they are hidden where they are shown."""
+    user = info.get("user")
+    if isinstance(user, dict) and "name" in user:
+        user["name"] = hide(str(user["name"]))
+    if isinstance(info.get("api_versions"), list):
+        spoken = API_PREFIX.rpartition("/v")[2]  # compared before anything is hidden
+        info["api_versions"] = [
+            v if str(v) == spoken else hide(str(v)) for v in info["api_versions"]
+        ]
+    return info
 
 
 def error_details(body: bytes) -> dict[str, Any]:
@@ -389,19 +336,58 @@ def _json_object(body: bytes) -> dict[str, Any]:
     return found if isinstance(found, dict) else {}
 
 
-def envelope(body: bytes) -> tuple[str, str, str, str]:
+def envelope(body: bytes, hide: Callable[[str], str] = str) -> tuple[str, str, str, str]:
     """``(code, kind, message, path)`` of a §5 error body; empty strings when it is
     not one. The server's own sentence is what the user is shown (and logged), as the app
-    keeps a text from outside (``log_redact.foreign``: cut short, any secret hidden)."""
+    keeps a text from outside (``log_redact.foreign``: cut short, any secret hidden), the
+    token taken out first (*hide*). ``code`` and ``kind`` are as sent: they decide."""
     found = _json_object(body).get("error")
     if not isinstance(found, dict):
         return "", "", "", ""
     return (
         str(found.get("code") or ""),
         str(found.get("kind") or ""),
-        log_redact.foreign(str(found.get("message") or "")),
-        str(found.get("path") or ""),
+        log_redact.foreign(hide(str(found.get("message") or ""))),
+        hide(str(found.get("path") or "")),
     )
+
+
+_REDIRECTS = frozenset({301, 302, 303, 307, 308})
+
+
+def _redirected(
+    base: str, url: str, location: str, hide: Callable[[str], str] = str
+) -> StorageFailure:
+    """The redirect a call to *url* got, in words. It is not followed: the token is for the
+    address typed. The address to enter instead is named when it is sure: the same call, under
+    another base. ``unreachable``, so uploads wait: a network's sign-in page answers so too,
+    until somebody signs in there."""
+    try:
+        named = hide(address_only(urljoin(url, location))) if location else ""
+    except ValueError:
+        named = ""
+    call = url.partition("?")[0][len(base) :]
+    if named.endswith(f"/{call}"):
+        fix = f"If that is your server, enter {named[: -len(call)]} in Settings ▸ Server."
+    else:
+        fix = "Ask the server's administrator for the address to enter in Settings ▸ Server."
+    to = log_redact.foreign(named) if named else "another address"
+    return StorageFailure(
+        "unreachable",
+        "redirected",
+        f"{base} sends this PC on to {to}. Nothing was sent there: a sign-in goes only to the "
+        f"address it was saved for. {fix}",
+    )
+
+
+_ADD_SIGN_IN = " Add its token in Settings ▸ Server."
+
+
+def _elsewhere(base: str) -> str:
+    """Where this PC's server of that host is, when a project names its former http address."""
+    from . import server_settings  # above this module
+
+    return server_settings.other_address_note(base)
 
 
 def _refusal(answer: _Answer, what: str) -> BaseException:
@@ -412,7 +398,7 @@ def _refusal(answer: _Answer, what: str) -> BaseException:
     ``store_entry_missing`` is the one code that overrides its status: a base path
     that is not there is a configuration mistake, not "no evidence here".
     """
-    code, echoed, message, path = envelope(answer.body)
+    code, echoed, message, path = envelope(answer.body, answer.hide)
     default = (
         "denied" if code == "store_entry_missing" else STATUS_KIND.get(answer.status, "denied")
     )
@@ -422,7 +408,13 @@ def _refusal(answer: _Answer, what: str) -> BaseException:
     return _as_error(kind, f"{said} ({where})" if where else said)
 
 
-def _transport_error(exc: BaseException, what: str, wire: _Wire) -> BaseException:
+#: What OpenSSL says of an answer that is no TLS: the server speaks plain HTTP there.
+_NOT_TLS = frozenset({"WRONG_VERSION_NUMBER", "RECORD_LAYER_FAILURE", "HTTP_REQUEST"})
+
+
+def _transport_error(
+    exc: BaseException, what: str, wire: _Wire, endpoint: ApiEndpoint, hide: Callable[[str], str]
+) -> BaseException:
     """A failure that never became an answer. A rejected certificate is ``denied``,
     never ``unreachable``: the host answered and TRUST failed, and reporting it as a
     network problem hides a wrong hostname or an expired certificate behind an
@@ -430,11 +422,20 @@ def _transport_error(exc: BaseException, what: str, wire: _Wire) -> BaseExceptio
     where = f" ({what})" if what else ""
     reason = getattr(exc, "reason", exc)
     if isinstance(reason, ssl.SSLCertVerificationError):
-        return refused(reason, wire.identity, wire.endpoint, where, wire.scope)
+        return refused(reason, wire.identity, endpoint, where, wire.scope)
+    if isinstance(reason, ssl.SSLError) and reason.reason in _NOT_TLS:
+        return StorageFailure(
+            "unreachable",
+            "tls_off",
+            f"{wire.base} does not answer with an encrypted connection (TLS), so nothing was "
+            "sent. If this server speaks plain HTTP, enter its http:// address in Settings ▸ "
+            "Server, choose plain HTTP and click Save sign-in.",
+            str(reason),
+        )
     if isinstance(reason, ssl.SSLError):
         return ConnectionError(f"TLS failed: {reason}{where}")
     if isinstance(reason, TimeoutError):
         return TimeoutError(f"{reason}{where}")
     if isinstance(exc, TimeoutError):
         return TimeoutError(f"{exc}{where}")
-    return ConnectionError(f"{reason}{where}")
+    return ConnectionError(f"{hide(str(reason))}{where}")

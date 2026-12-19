@@ -117,7 +117,11 @@ def noise(seed: str, size: int) -> bytes:
     return bytes(out[:size])
 
 
-CONFIG = json.dumps({"project_id": PID}).encode()
+#: A project's config.json, its defaults with where their templates come from (origin's keys).
+CONFIG = json.dumps({"project_id": PID, "origin": {
+    "default_export_package": "builtin_word_export", "default_export_package_source": "procedo",
+    "default_report_package": "builtin_html_report", "default_report_package_source": "project",
+}}).encode()  # fmt: skip
 BIG_TEXT = ("# Notes\n" + "Étape de mesure: tension et courant.\n" * 40000).encode("utf-8")
 FILES: dict[str, bytes] = {
     "config/config.json": CONFIG,
@@ -1049,7 +1053,7 @@ def api_session(base_url: str, role: str = "bench") -> ApiSession:
     """A session of the login holding *role* (``bench``; ``mover``: an unset mover's token
     skips the case, saying which variable to set)."""
     token = server_target.token(role)
-    return ApiSession(server_target.endpoint(base_url), lambda _identity: (role, token))
+    return ApiSession(server_target.endpoint(base_url), server_target.lookup(role, token))
 
 
 def own_project(monkeypatch) -> None:

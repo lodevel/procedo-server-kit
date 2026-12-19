@@ -18,13 +18,16 @@ from __future__ import annotations
 import logging
 import os
 import stat as stat_module
+from collections.abc import Mapping
 from pathlib import Path, PurePath
 
+from . import project_zip_format
 from .evidence_store import EvidenceError
-from .evidence_tree import TreeIO
+from .evidence_tree import TreeIO, name_key
+from .project_key_files import private_key
 from .project_never_travels import exclusion
-from .project_origin import Stamp
-from .project_sync_plan import Refusal
+from .project_origin import CONFIG_FILE, Row, Stamp
+from .project_sync_plan import DELETE_LOCAL, DOWNLOAD, Plan, Refusal
 
 log = logging.getLogger(__name__)
 
@@ -84,14 +87,19 @@ def _walk_failed(exc: OSError) -> None:
     raise exc
 
 
-def scan_local(root: Path, *, refused: list[Refusal] | None = None) -> dict[str, Stamp]:
+def scan_local(
+    root: Path, *, refused: list[Refusal] | None = None, known: Mapping[str, Row] | None = None
+) -> dict[str, Stamp]:
     """Every file of the project in the working copy, by relative POSIX path.
 
     Excluded folders are PRUNED rather than walked, and so are links — a link is
     never followed and never synced: what it points at is this machine's business,
-    and *refused* collects them for the report.
+    and *refused* collects them for the report. So is a file that stays here (:func:`kept_here`),
+    looked for in the files *known* (the manifest) does not hold as they are: the ones a pass
+    would send.
     """
     root = Path(root)
+    known = known or {}
     found: dict[str, Stamp] = {}
     for dirpath, dirnames, filenames in os.walk(root, onerror=_walk_failed):
         here = Path(dirpath).relative_to(root).as_posix()
@@ -115,8 +123,83 @@ def scan_local(root: Path, *, refused: list[Refusal] | None = None) -> dict[str,
                 _link_refused(refused, rel, "file")
                 continue
             info = path.stat()
-            found[rel] = Stamp(info.st_size, info.st_mtime)
+            stamp = Stamp(info.st_size, info.st_mtime)
+            row = known.get(rel)
+            why = kept_here(rel, path, stamp.size) if row is None or row.local != stamp else ""
+            if why:
+                log.info("project sync: %s stays here: %s", rel, why)
+                if refused is not None:
+                    refused.append(Refusal(rel, "local", why, stays=True))
+                continue
+            found[rel] = stamp
     return found
+
+
+def is_config(rel: str) -> bool:
+    """Whether the project's file *rel* is a configuration, whose content a pass checks."""
+    return project_zip_format.is_checked(f"{project_zip_format.PROJECT}/{rel}")
+
+
+def _config_problem(data: bytes) -> str:
+    """Why a configuration is not sent as it is (``""``: it may be), by what the project zip's
+    import refuses too (``project_zip_format``): the setting named, its content never repeated."""
+    found, why = project_zip_format.read_config(data)
+    if why or not (why := project_zip_format.address_problem(found)):
+        return why
+    return (
+        f"{why}: remove a user, a password or a token typed there, in Project Configuration › "
+        "Evidence"
+    )
+
+
+def outgoing(rel: str, data: bytes) -> bytes:
+    """*data*, the project's file *rel* as it was read to be sent; a configuration that may not be
+    is refused: the scan looked at it earlier."""
+    if is_config(rel) and (why := _config_problem(data)):
+        raise EvidenceError("invalid", f"{rel} is not sent: {why}")
+    return data
+
+
+def kept_here(rel: str, path: Path, size: int) -> str:
+    """Why the project's file *rel* (at *path*) is not sent (``""``: it may be): a private key
+    (:mod:`project_key_files`), or what a configuration holds."""
+    if not is_config(rel):
+        return private_key(rel, path, size)
+    if size > project_zip_format.MAX_CHECKED:
+        return project_zip_format.TOO_LARGE
+    try:
+        return _config_problem(path.read_bytes())
+    except OSError:
+        return "it cannot be read now; the next time looks again"
+
+
+def keys_at_risk(root: Path, local: Mapping[str, Stamp], made: Plan, refused: list) -> bool:
+    """Whether *made* would remove or replace a private key of this PC, one synced in the past
+    (:func:`scan_local` does not open a file the manifest holds): each is added to *refused*."""
+    here = {name_key(rel): (rel, stamp.size) for rel, stamp in local.items()}
+    before = len(refused)
+    for action in made.actions:
+        if action.kind not in (DELETE_LOCAL, DOWNLOAD) or name_key(action.path) not in here:
+            continue
+        rel, size = here[name_key(action.path)]
+        if why := private_key(rel, local_path(root, rel), size):
+            refused.append(Refusal(rel, "local", why, stays=True))
+    return len(refused) > before
+
+
+def staying(refused: list[Refusal]) -> frozenset[str]:
+    """The paths of a scan's *refused* that stay here: the plan leaves them alone on both sides
+    (``project_sync_plan.plan``), as the server's file there is another one."""
+    return frozenset(r.path for r in refused if r.stays)
+
+
+def require_config(local: Mapping[str, Stamp], refused: list[Refusal]) -> None:
+    """A project whose ``config/config.json`` is not among *local*, the files to send, is not
+    published at all: without it, the server would hold no project."""
+    wanted = name_key(CONFIG_FILE)
+    if wanted not in map(name_key, local):
+        why = next((r.why for r in refused if name_key(r.path) == wanted), "it is not there now")
+        raise EvidenceError("invalid", f"Nothing was published. {CONFIG_FILE}: {why}.")
 
 
 def _link_refused(refused: list[Refusal] | None, rel: str, kind: str) -> None:

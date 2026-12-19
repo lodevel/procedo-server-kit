@@ -13,7 +13,9 @@ Qt-free and layout-free: a store with a local ``outbox`` has pending runs (one w
 has none), and everything else is the store's own answer.
 
 The outbox is read ONCE per operation (``ctx.memo``): a badge snapshot of a hundred
-tests parses it once, not once per call. A context from :func:`offline_context` answers
+tests parses it once, not once per call — again only when a part of a pending run is not
+found, to tell one really missing from one an upload took since (:func:`read_where_it_is`),
+and that read is the operation's from then on. A context from :func:`offline_context` answers
 from this PC alone — what a view shows when the store could not answer — and never
 falls through to the store.
 
@@ -29,8 +31,9 @@ falls through to the store.
   save is queued, and added to the board's at the push
   (:func:`evidence_outbox.queue_board_entries`); what the board holds is the store's entries
   then those still queued here.
-* :func:`read_file` — one file of a run (result, log, picture) where it is now: this
-  PC's copy, or the store's once the run was uploaded mid-read. Every report read uses it.
+* :func:`read_where_it_is`, :func:`read_file` — a run's folder or one file of it (result,
+  log, picture, what it ran, its missing files) where it is now: this PC's copy, or the
+  store's once the run was uploaded mid-read. Every report read goes through it.
 ** :func:`boards`, :func:`queued_artifacts` — a board only a queued entry names yet, and
   this PC's copies of artifacts still waiting.
 """
@@ -38,12 +41,14 @@ falls through to the store.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import TypeVar
 
 from . import evidence_outbox, server_offer
 from .annotation_entries import outcome
+from .evidence_remote_cache import used
 from .evidence_shared_layout import pointer_of_test
 from .evidence_shared_manifest import after_pushes, annotation_of, run_info
 from .evidence_store import (
@@ -58,6 +63,8 @@ from .evidence_store import (
     guard_component,
 )
 from .evidence_tree import name_key
+
+T = TypeVar("T")
 
 _OFFLINE = "outbox_reads.offline"
 
@@ -111,13 +118,16 @@ class _Waiting:
         return self.by_board.get(name_key(board), [])
 
 
-def _waiting(store: EvidenceStore | None, project_id: str, ctx: OpContext | None) -> _Waiting:
-    """This project's outbox, read once per operation (no ``ctx``: read for this call)."""
+def _waiting(
+    store: EvidenceStore | None, project_id: str, ctx: OpContext | None, *, again: bool = False
+) -> _Waiting:
+    """This project's outbox, read once per operation (no ``ctx``: read for this call);
+    ``again``: read now, and kept for the rest of the operation."""
     if getattr(store, "outbox", None) is None:
         return _Waiting()
     memo = ctx.memo if ctx is not None else {}
     key = ("outbox_reads", project_id, id(store))
-    if key not in memo:
+    if again or key not in memo:
         memo[key] = _Waiting(*evidence_outbox.waiting(store, project_id))
     return memo[key]
 
@@ -176,13 +186,45 @@ def is_pending(store: EvidenceStore, key: EvidenceKey, ctx: OpContext | None = N
 
 
 def local_path(store: EvidenceStore, key: EvidenceKey, ctx: OpContext | None = None) -> Path:
-    """``store.local_path``, except that a pending run is its payload on this PC."""
+    """``store.local_path``, except that a pending run is its payload on this PC. A run's copy in
+    this PC's cache handed out is now the one used last (:func:`evidence_remote_cache.used`): the
+    last one its ceiling removes."""
     if key.kind == "run" and is_pending(store, key, ctx):
         d = store.outbox / key.run_id
         return d / guard_component(key.name) if key.name else d
     if is_offline(ctx):
         raise EvidenceError("not_found", f"{key.run_id} is not waiting on this PC")
-    return store.local_path(key, ctx=ctx)
+    path = store.local_path(key, ctx=ctx)
+    if key.kind == "run":  # the run's folder: as many levels up as the name has parts
+        used(path.parents[len(PurePosixPath(key.name).parts) - 1] if key.name else path)
+    return path
+
+
+def read_where_it_is(
+    store: EvidenceStore | None,
+    path: Path,
+    keys: Iterable[EvidenceKey | None],
+    ctx: OpContext | None,
+    read: Callable[[Path], T],
+    lost: Callable[[T], bool] = lambda _answer: False,
+) -> tuple[T, Path]:
+    """``(read(path), where it was read)`` for a run's folder or one file of it, read where
+    the run is now: ``path`` as a snapshot handed it out (this PC's copy of a pending run, or
+    where the store keeps the run), else — the read failed, or its answer says a part of the
+    run is not there (``lost``), and the run has been uploaded since (the store holds it
+    whole before the upload takes this PC's copy, in part or at once) — the store's copy of
+    the same run at the same relative path (a generation never changes, so its run id still
+    finds it). ``keys``: the runs ``path`` may belong to. Never waits for an upload: a report
+    reads a pending run from this PC, share down or not."""
+    try:
+        answer = read(path)
+    except OSError:
+        moved = _uploaded_copy(store, path, keys, ctx)
+        if moved is None:
+            raise
+        return read(moved), moved
+    moved = _uploaded_copy(store, path, keys, ctx) if lost(answer) else None
+    return (answer, path) if moved is None else (read(moved), moved)
 
 
 def read_file(
@@ -191,19 +233,9 @@ def read_file(
     keys: Iterable[EvidenceKey | None] = (),
     ctx: OpContext | None = None,
 ) -> bytes:
-    """One file of a run — a result, a log, a picture — read where it is now: ``path`` as
-    a snapshot handed it out (this PC's copy of a pending run, or where the store keeps
-    the run), else, when this PC's copy vanished because the run was just uploaded, the
-    store's copy of the same run at the same relative path (a generation never changes,
-    so its run id still finds it). ``keys``: the runs ``path`` may belong to. Never waits
-    for an upload: a report reads a pending run from this PC, share down or not."""
-    try:
-        return path.read_bytes()
-    except FileNotFoundError:
-        moved = None if is_offline(ctx) else _uploaded_copy(store, path, keys, ctx)
-        if moved is None:
-            raise
-    return moved.read_bytes()
+    """One file of a run — a result, a log, a picture — read where it is now
+    (:func:`read_where_it_is`)."""
+    return read_where_it_is(store, path, keys, ctx, Path.read_bytes)[0]
 
 
 def _uploaded_copy(
@@ -212,19 +244,33 @@ def _uploaded_copy(
     keys: Iterable[EvidenceKey | None],
     ctx: OpContext | None,
 ) -> Path | None:
-    """Where the store keeps ``path`` now, for a file of a pending run's payload whose run
-    has been uploaded since (its entry is gone); ``None`` for any other path."""
-    if getattr(store, "outbox", None) is None:
+    """Where the store keeps ``path`` now, for a part of a pending run's payload whose run
+    has been uploaded since (:func:`_uploaded`); ``None`` for any other path, and offline."""
+    if getattr(store, "outbox", None) is None or is_offline(ctx):
         return None
     for key in keys:
         if key is None or key.run_id in (None, CURRENT_RUN):
             continue
         payload = store.outbox / key.run_id
         if path.is_relative_to(payload):
-            if is_pending(store, key, ctx):
-                return None  # still waiting here: the file is really missing
-            return store.local_path(replace(key, name="")) / path.relative_to(payload)
+            part = path.relative_to(payload)
+            if not _uploaded(store, key, part.as_posix(), ctx):
+                return None  # still waiting here: the part is really missing
+            return store.local_path(replace(key, name="")) / part
     return None
+
+
+def _uploaded(store: EvidenceStore, key: EvidenceKey, part: str, ctx: OpContext | None) -> bool:
+    """Whether the pending run ``key`` names is no longer waiting here (its entry or its payload
+    gone: :func:`evidence_outbox.waiting`), the outbox read again for this (the operation's read
+    may be older than the upload). A file its manifest does not list (``part``; ``"."``: its
+    folder) was never in it: no upload took it."""
+    m = _waiting(store, key.project_id, ctx).manifest(key.run_id)
+    if m is None:
+        return True
+    if part != "." and part not in {f.get("name") for f in m.get("files") or []}:
+        return False
+    return _waiting(store, key.project_id, ctx, again=True).manifest(key.run_id) is None
 
 
 def read_run(
@@ -238,8 +284,9 @@ def read_run(
     """``store.read_run``, except that a pending run's result is read from this PC."""
     if _waiting(store, project_id, ctx).manifest(run_id) is not None:
         path = store.outbox / run_id / RESULT_FILE
+        kept = store.committed_result(run_id)  # its commit's bytes: the run waits (``_waiting``)
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            return json.loads(kept if kept is not None else path.read_bytes())
         except FileNotFoundError:
             pass  # pushed while we looked — or it never had one: the store says which
         except (OSError, ValueError) as exc:

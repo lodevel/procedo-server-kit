@@ -70,6 +70,21 @@ KINDS = {
     "gone": "not_found",
 }
 SECRET_NAMES = ("password", "passwd", "passphrase", "secret", "private_key", "token")
+#: §5.16's library kinds, in its table's order, and those that always hold code.
+LIBRARY_KINDS = (
+    "bundle",
+    "config",
+    "report",
+    "report_tool",
+    "export",
+    "wording",
+    "capability",
+    "wizard",
+    "skill",
+    "tool",
+    "package",
+)
+ALWAYS_CODE = ("capability", "wizard", "tool", "package", "report_tool")
 
 
 # ---- Bytes ------------------------------------------------------------------------------------
@@ -1539,34 +1554,6 @@ def test_a_releases_document_the_server_cannot_give_is_missing_by_its_name(api):
     assert project.read()["releases"][T1_ID][0].get("missing") == expected
 
 
-@pytest.mark.rule("5.4.numbered-before-releases")
-def test_a_number_carried_before_releases_is_kept_and_the_next_release_follows_it(api):
-    """An importer files a release a test carried before releases existed (§6.7)."""
-    project = api.create(a_test())
-    sent = {
-        "import": True,
-        "version": 4,
-        "released_at": "2020-03-03T03:03:03Z",
-        "test": "T1",
-        "format": "text",
-        "fingerprint": a_hex(),
-        "content": a_hex(),
-        "numbered_before_releases": True,
-        "documents": {},
-    }
-    made = ok(project.release(T1_ID, sent, role="importer"))
-    assert (made["version"], made.get("numbered_before_releases")) == (4, True), made
-    [listed] = project.releases(T1_ID)
-    assert listed.get("numbered_before_releases") is True, listed
-    [one] = project.releases(T1_ID)  # with its documents
-    assert one.get("numbered_before_releases") is True, one
-    assert project.read()["releases"][T1_ID][0].get("numbered_before_releases") is True
-    held = project.read()["files"]
-    named = {p: held[p]["version"] for p in a_test()}
-    after = ok(project.release(T1_ID, a_release(named)))
-    assert after["version"] == 5 and "numbered_before_releases" not in after, after
-
-
 # ---- §6.5 The library ---------------------------------------------------------------------------
 
 
@@ -1640,17 +1627,54 @@ def test_l1_lists_by_kind_id_and_publication_without_manifests(api):
     assert reply.parts == {version(archive): archive}
 
 
+@pytest.mark.rule("5.16.every-kind", "L2.manifest", "L2.read-twin")
+def test_every_kind_of_the_library_is_published_listed_and_read(api):
+    """§5.16's table: each kind read back in full, its manifest and its archive, by L2's GET and
+    by its ``/read`` twin."""
+    item_id = f"kit-{server_target.fresh_suffix()}"
+    for kind in LIBRARY_KINDS:
+        more = {"contains_code": True} if kind in ALWAYS_CODE else {}
+        manifest = {"package_id": item_id, "package_version": "1.0", "kind": kind}
+        archive = binary(200)
+        ok(publish(api, kind, item_id, "1.0", archive, manifest=manifest, **more))
+        listed = ok(api.get("library", {"kind": kind}))["items"]
+        assert [i["kind"] for i in listed if i["id"] == item_id] == [kind]
+        path = f"library/{kind}/{item_id}/1.0"
+        for reply in (api.get(path), api.post(f"{path}/read", {"have": []})):
+            item = ok(reply)
+            assert (item["kind"], item["manifest"]) == (kind, manifest), item
+            assert list(reply.parts.values()) == [archive]
+
+
+def test_the_kit_s_library_kinds_are_the_reference_server_s_and_the_app_s():
+    """One table: the kit's kinds and code kinds are the reference server's, both ways, and the
+    app's, but for the kinds its library does not publish or download. Capabilities, wizards,
+    chat skills, Studio's tools and whole packages reach a PC through *Package Sources* (a
+    folder, an archive, a git repository), not through the library: the contract keeps their
+    kinds for a server's own library."""
+    from reference_server import library as reference_library
+
+    from procedo.core import library_api, library_entry
+
+    assert LIBRARY_KINDS == reference_library.KINDS
+    assert ALWAYS_CODE == reference_library.ALWAYS_CODE
+    not_in_the_app = {"capability", "wizard", "skill", "tool", "package"}
+    assert set(library_entry.KINDS) == set(LIBRARY_KINDS) - not_in_the_app
+    assert library_api.ALWAYS_CODE == set(ALWAYS_CODE)
+
+
 @pytest.mark.rule("L1.kind-order")
 def test_l1_orders_the_kinds_by_their_names_not_by_the_table(api):
-    """§6.5 L1: kinds by their names' code points (``capability`` before ``export`` before
-    ``report``), where 5.16's table lists ``report``, ``export``, ``capability``."""
+    """§6.5 L1: kinds by their names' code points (``capability``, ``export``, ``report``,
+    ``report_tool``, ``skill``), where 5.16's table lists ``report``, ``report_tool``,
+    ``export``, ``capability``, ``skill``."""
     base = f"kit-{server_target.fresh_suffix()}"
-    for kind in ("report", "export", "capability"):
-        more = {"contains_code": True} if kind == "capability" else {}
+    for kind in ("report", "report_tool", "skill", "export", "capability"):
+        more = {"contains_code": True} if kind in ALWAYS_CODE else {}
         ok(publish(api, kind, f"{base}-{kind}", "1.0", binary(200), **more))
     items = ok(api.get("library"))["items"]
     kinds = [item["kind"] for item in items if item["id"].startswith(base)]
-    assert kinds == ["capability", "export", "report"], kinds
+    assert kinds == ["capability", "export", "report", "report_tool", "skill"], kinds
 
 
 @pytest.mark.rule("L1.kind-400")
@@ -1685,7 +1709,7 @@ def test_a_library_version_differing_only_by_case_is_409_exists(api):
 
 @pytest.mark.rule("5.16.contains-code-400")
 def test_contains_code_false_for_a_kind_that_holds_code_is_400(api):
-    for kind in ("capability", "wizard", "tool", "package"):
+    for kind in ALWAYS_CODE:
         item_id = f"kit-{server_target.fresh_suffix()}"
         refused(publish(api, kind, item_id, "1.0", binary(200)), 400, "bad_request")
         refused(api.get(f"library/{kind}/{item_id}/1.0"), 404, "not_found")
@@ -1705,6 +1729,11 @@ def test_only_a_publisher_publishes_an_item_holding_code(api):
     )
     reply = publish(api, "config", f"{item_id}-m", "1.0", binary(200), role="manager")
     refused(reply, 403, "forbidden")
+    reply = publish(
+        api, "report_tool", item_id, "1.0", binary(200), role="bench_only", contains_code=True
+    )
+    refused(reply, 403, "forbidden")
+    refused(api.get(f"library/report_tool/{item_id}/1.0"), 404, "not_found")
 
 
 # ---- §6.6, §7 Storages and large files --------------------------------------------------------

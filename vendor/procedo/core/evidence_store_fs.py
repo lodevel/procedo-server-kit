@@ -16,11 +16,13 @@ from datetime import datetime
 from pathlib import Path, PureWindowsPath
 
 from .evidence_store import (
+    NO_FOLDER,
     Absent,
     ArtifactInfo,
     AuthRequired,
     EvidenceError,
     EvidenceKey,
+    FolderMissing,
 )
 
 #: winbase.h DRIVE_UNKNOWN, DRIVE_NO_ROOT_DIR, DRIVE_REMOTE: a drive this process cannot
@@ -54,7 +56,8 @@ def os_error(exc: OSError, key: EvidenceKey | None = None) -> EvidenceError:
     if isinstance(exc, TimeoutError):
         return EvidenceError("timeout", str(exc), key)
     if isinstance(exc, ConnectionError):
-        return EvidenceError("unreachable", str(exc), key)
+        code = NO_FOLDER if isinstance(exc, FolderMissing) else ""
+        return EvidenceError("unreachable", str(exc), key, code=code)
     return EvidenceError("denied", str(exc), key)
 
 
@@ -126,10 +129,12 @@ def _format_mtime(seconds: float) -> str:
     return datetime.fromtimestamp(seconds).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _read_json(path: Path) -> dict:
+def read_json_file(path: Path) -> dict:
+    """The JSON object in the local file *path*; ``{}`` when it is absent, unreadable, not
+    JSON or not an object (a damaged record reads as none)."""
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-    except (json.JSONDecodeError, OSError):
+    except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}

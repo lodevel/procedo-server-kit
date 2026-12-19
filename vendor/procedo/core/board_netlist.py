@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from . import config_manager
 
 SECTION = "net_explorer"  # config.json: {"net_explorer": {"hide_prefixes": [...]}}
+HIDE_PREFIXES = "hide_prefixes"  # the section's one key
 DEFAULT_HIDE_PREFIXES = ("Net",)  # Altium's auto-generated net names
 
 
@@ -22,12 +23,15 @@ def read_hide_prefixes(config_dir: Path | None) -> list[str]:
     """The net-name prefixes the browsers hide by default, from ``config.json`` in
     *config_dir* (a project's or a template's ``config`` folder; None: no project), else
     :data:`DEFAULT_HIDE_PREFIXES`."""
-    section = (
-        config_manager.read_config_section(Path(config_dir), SECTION)
-        if config_dir is not None
-        else {}
+    return hide_prefixes_in(
+        config_manager.read_unified_config(Path(config_dir)) if config_dir is not None else {}
     )
-    stored = section.get("hide_prefixes") if isinstance(section, dict) else None
+
+
+def hide_prefixes_in(cfg: dict) -> list[str]:
+    """:func:`read_hide_prefixes` of a ``config.json`` read already (*cfg*)."""
+    section = cfg.get(SECTION, {})
+    stored = section.get(HIDE_PREFIXES) if isinstance(section, dict) else None
     return [str(p) for p in stored] if isinstance(stored, list) else list(DEFAULT_HIDE_PREFIXES)
 
 
@@ -36,7 +40,7 @@ def write_hide_prefixes(config_dir: Path, prefixes) -> None:
     focus-out must not wake a file watcher)."""
     prefixes = [str(p) for p in prefixes]
     if prefixes != read_hide_prefixes(config_dir):
-        config_manager.write_config_section(Path(config_dir), SECTION, {"hide_prefixes": prefixes})
+        config_manager.write_config_section(Path(config_dir), SECTION, {HIDE_PREFIXES: prefixes})
 
 
 def pin_name(pin) -> str:
@@ -47,41 +51,32 @@ def pin_net(pin) -> str:
     return (pin.get("net") if isinstance(pin, dict) else "") or ""
 
 
-# archive path -> (its size and time when read, {refdes: [(pin name, net)]})
-_BOARD_PINS: dict[str, tuple[tuple, dict]] = {}
+_BOARD_PINS: dict[str, dict] = {}  # an archive's checksum -> {refdes: [(pin name, net)]}
 
 
-def board_pins(archive: Path | None, list_components=None) -> dict:
-    """``{refdes: [(pin name, net)]}`` of the board in *archive*, read with
-    ``list_components()`` once per version of the file — slow (the ODB tool, or its
-    cache), so only on a background thread. Without ``list_components``, what was read
-    already, with no I/O at all (the GUI thread's way); empty when nothing was.
+def board_pins(checksum: str, list_components=None) -> dict:
+    """``{refdes: [(pin name, net)]}`` of the board whose archive has *checksum*, read with
+    ``list_components()`` once per archive — slow (the ODB tool, or its cache), so only on a
+    background thread. Without ``list_components``, what was read already, with no I/O at all
+    (the GUI thread's way); empty when nothing was.
 
     A listing that fails is no netlist (the pictures never depend on it) and is asked
     again next time; an empty one is kept: the listing already answers every failure
     of the ODB tool with an empty list, and asking again would rerun the tool each step."""
-    if archive is None:
+    if not checksum:
         return {}
-    key = str(archive)
-    if list_components is None:
-        return _BOARD_PINS.get(key, ((), {}))[1]
-    try:
-        stat = Path(archive).stat()
-    except OSError:
-        return {}
-    version = (stat.st_size, stat.st_mtime_ns)
-    known = _BOARD_PINS.get(key)
-    if known is None or known[0] != version:
+    if checksum not in _BOARD_PINS:
+        if list_components is None:
+            return {}
         try:
-            pins = {
+            _BOARD_PINS[checksum] = {
                 c["refdes"]: [(pin_name(p), pin_net(p)) for p in c.get("pins") or ()]
                 for c in list_components()
                 if isinstance(c, dict) and c.get("refdes")
             }
         except Exception:  # noqa: BLE001 — a damaged listing: no netlist, never no pictures
             return {}
-        known = _BOARD_PINS[key] = version, pins
-    return known[1]
+    return _BOARD_PINS[checksum]
 
 
 def location_net(pins: dict, component: str, pin) -> str:
@@ -101,7 +96,6 @@ MENTION_START = (
 MENTION_END = r"(?!\w|\.\w)"  # ...and ends one: "U46.1" is not "U46" (a full stop after a name, a range dash are no part of it)
 MENTION_PIN = r"(?:\s+pins?\s+|#)"  # between a mentioned location and its pin: "P15 pin 29", "P3#8"
 _PAREN = r"\s*\(([^()]*)\)"  # the "(…)" directly after it
-_PROSE = re.compile(r"[a-z]+[,:;]?")  # an English word: "(with 10:1 probe)" is a note, not a name
 _PINNED = re.compile(
     r"[^\s()#]+" + MENTION_PIN + r"\d+(?:\s*[/-]\s*\d+)?"
 )  # "P3#9", "P15 pin 29": a location
@@ -110,9 +104,7 @@ _PINNED = re.compile(
 def location_name(text: str, component: str, pin) -> str:
     """The name *text* gives a location: the "(…)" directly after its first mention
     that has one — ``TP PMU.I0 (I#BOARD_PR_0)``, ``P15 pin 29/30 (+AVDD_PR_16V)``,
-    ``J4 pins 6-10 (PWR_CAP)``, ``P3#8 (ENA)`` — verbatim; "" when none does. A note
-    there — a lower-case word in it (``(with 10:1 probe)``) or no letter or digit
-    (``(-)``) — or another location (``GND (P3#9)``) is not a name."""
+    ``J4 pins 6-10 (PWR_CAP)``, ``P3#8 (ENA)`` — verbatim; "" when none does."""
     c = re.escape(component or "")
     if not c or not text:
         return ""
@@ -143,12 +135,10 @@ def _names_pin(pin: int | None, first: str, sep: str | None, last: str | None) -
 
 
 def _is_name(text: str) -> bool:
-    """A "(…)" names a location unless it is a note or another location (``GND (P3#9)``)."""
-    words = text.split()
+    """A "(…)" names a location unless it is a sign (``(-)``), the step's settings
+    (``(target = "OK")``) or another location (``GND (P3#9)``)."""
     return (
-        any(ch.isalnum() for ch in text)
-        and not any(_PROSE.fullmatch(w) for w in words)
-        and not _PINNED.fullmatch(text.strip())
+        any(ch.isalnum() for ch in text) and "=" not in text and not _PINNED.fullmatch(text.strip())
     )
 
 

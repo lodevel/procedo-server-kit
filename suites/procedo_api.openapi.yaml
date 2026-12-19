@@ -8,7 +8,9 @@ info:
     every object's JSON schema, the multipart bodies and the error envelope. It never differs
     from the contract; where the two seem to, the contract's prose says what is meant. How a
     server stores anything (a database, files, a bucket) is its own business: the twin describes
-    only what travels.
+    only what travels. The references to `data_format.md`, `web_api_spec.md` and
+    `web_api_projects.md` name the app's own design documents, which the conformance kit does
+    not ship: the contract says the same in its own sections.
 
     Rules a server developer reads first (data_format.md §1):
 
@@ -73,8 +75,8 @@ info:
     - The transport is `web_api_spec.md`: base address and prefix (§3.0), /info (§3.1), bearer
       auth (§6), TLS, timeouts, persistent connections (§7), the error envelope (§5),
       `X-Bench-Store: v1` and `X-Request-Id` on every answer, gzip on a plain JSON body (a
-      multipart body never carries a `Content-Encoding`, as a whole or a part: its JSON part is
-      plain JSON). A reverse proxy in front streams a request's body to the API as it arrives
+      gzipped request body is taken; a multipart body never carries a `Content-Encoding`, as a
+      whole or a part: its JSON part is plain JSON). A reverse proxy in front streams a request's body to the API as it arrives
       (the answer to an upload within 30 s of its last byte) and starts each answer within 30 s
       (contract §3.6).
 servers:
@@ -770,13 +772,11 @@ paths:
         The files are put in their storage first (data_format.md §3.5); for an `api` storage
         they are parts of this request. One step, all or nothing: check every file's bytes are
         there, in this project (else `409 missing_files`; a blob held but damaged counts as
-        missing), create the project and the board when new (a format-1 run's board is the "no
-        part number" one, data_format.md §4.5), store the run (a replay with the same JSON,
+        missing), create the project and the board when new, store the run (a replay with the same JSON,
         every encoding undone, answers `already`, and a deleted run stays deleted; another run
         under the same id is `409 run_conflict`, kind `corrupt`; a run_id a manager purged is
         `409 deleted`), file it under its `test_id` and apply the pointer rule to that test
-        id's mark on the board. A format-2 run with `lot` is `400
-        bad_request`. On a server offering U1, an `operator` none of its users is `409
+        id's mark on the board. On a server offering U1, an `operator` none of its users is `409
         unknown_operator`, nothing written (not for an import, nor a replay); on a server whose
         /info says `boards_registered: true`, a run on a board E4 does not list is `409
         unknown_board`, likewise. With `"import": true` (importer role, data_format.md §6.10) the run keeps
@@ -836,7 +836,7 @@ paths:
         - {name: firmware_version, in: query, schema: {type: string}}
         - name: part_number
           in: query
-          description: The run's board has that value; empty selects none (the "no part number" board, where every format-1 run is).
+          description: The run's board has that value; empty selects none (the "no part number" board).
           schema: {type: string}
         - name: board_revision
           in: query
@@ -844,7 +844,7 @@ paths:
           schema: {type: string}
         - name: lot
           in: query
-          description: Runs on a board whose lot is that value, and format-1 runs that recorded it (data_format.md §4.5).
+          description: Runs on a board whose lot is that value.
           schema: {type: string}
         - name: field
           in: query
@@ -873,8 +873,8 @@ paths:
           in: query
           description: |
             Runs with a measurement of this name, in any phase and attempt. With a bound, its
-            value_num within value_min and value_max, both inclusive (no value_num: no match);
-            with no bound, any value. A bound without measurement is `400 bad_request`.
+            value_num within value_min and value_max, both inclusive (no value_num: no match,
+            a truth's TRUE or FALSE included, 5.7); with no bound, any value. A bound without measurement is `400 bad_request`.
           schema: {type: string}
         - {name: value_min, in: query, schema: {type: number}}
         - {name: value_max, in: query, schema: {type: number}}
@@ -1514,8 +1514,8 @@ paths:
       summary: L1 - every kind (or one), every id with every version, in one answer
       description: |
         Ordered by kind, then id, both by code point (the kinds: `bundle`, `capability`,
-        `config`, `export`, `package`, `report`, `skill`, `tool`, `wizard`), then publication,
-        oldest first; the app orders versions itself. A `kind` that is none of the library's: `400 bad_request`.
+        `config`, `export`, `package`, `report`, `report_tool`, `skill`, `tool`, `wizard`,
+        `wording`), then publication, oldest first; the app orders versions itself. A `kind` that is none of the library's: `400 bad_request`.
       parameters:
         - name: kind
           in: query
@@ -1550,7 +1550,8 @@ paths:
         (details.content_sha256 is the stored one). One that differs from a held one only by
         case: `409 exists` (a PC's `<id>/<version>/` folder could not hold both).
         `contains_code` is the publisher's word (the server opens no archive), except that a
-        `capability`, `wizard`, `tool` or `package` always holds code (`false`: `400`); an item
+        `capability`, `wizard`, `tool`, `package` or `report_tool` always holds code (`false`:
+        `400`); an item
         holding code needs the `publisher` role (`403`). An archive over 1 MiB is uploaded
         first (B1, owner `library`).
       requestBody:
@@ -1827,7 +1828,7 @@ components:
       minimum: 1
       description: |
         2 for Run, Artifact, Board and BoardResults, whose board is part number + revision +
-        serial (a Run or an Artifact recorded without it is 1); 1 for the others. A value the
+        serial; 1 for the others. A value the
         object does not have is `400 bad_request`, details.format_version and details.known.
     Verdict:
       type: string
@@ -1840,7 +1841,7 @@ components:
       enum: [report, export, draft]
     LibraryKind:
       type: string
-      enum: [bundle, config, report, export, capability, wizard, skill, tool, package]
+      enum: [bundle, config, report, report_tool, export, wording, capability, wizard, skill, tool, package]
 
     # ---- Files and storages --------------------------------------------------------------
 
@@ -1892,7 +1893,9 @@ components:
       description: Where file bytes are (data_format.md §3.1, §4.15). params never hold a secret.
       required: [format_version, store_id, backend, params, identity, active, declared, reachable]
       properties:
-        format_version: {$ref: "#/components/schemas/FormatVersion"}
+        format_version:
+          allOf: [{$ref: "#/components/schemas/FormatVersion"}]
+          const: 1
         store_id: {type: integer}
         backend: {type: string, enum: [api, filesystem, ftps, sftp]}
         params:
@@ -1958,7 +1961,9 @@ components:
         app's machine and bench state (§4.2).
       required: [format_version, project_id]
       properties:
-        format_version: {$ref: "#/components/schemas/FormatVersion"}
+        format_version:
+          allOf: [{$ref: "#/components/schemas/FormatVersion"}]
+          const: 1
         project_id: {$ref: "#/components/schemas/ProjectId"}
         name: {type: string, description: "The project's folder name: one name every PC creates (data_format.md §4.2)."}
         path: {type: string, readOnly: true, description: "Its `name` as first stored, in NFC (P1 only)."}
@@ -2062,7 +2067,9 @@ components:
         project; the server reads `test_id` and `format` there.
       required: [format_version, test, test_id, format]
       properties:
-        format_version: {$ref: "#/components/schemas/FormatVersion"}
+        format_version:
+          allOf: [{$ref: "#/components/schemas/FormatVersion"}]
+          const: 1
         test: {type: string, description: "The test's name: its folder's, `tests/<test>/`."}
         test_id:
           allOf: [{$ref: "#/components/schemas/TestId"}]
@@ -2115,7 +2122,9 @@ components:
         its test's `test_id`: a rename keeps it, a deleted test's stays, a new test starts at 1.
       required: [format_version, test_id, test, format, fingerprint, content]
       properties:
-        format_version: {$ref: "#/components/schemas/FormatVersion"}
+        format_version:
+          allOf: [{$ref: "#/components/schemas/FormatVersion"}]
+          const: 1
         test_id:
           allOf: [{$ref: "#/components/schemas/TestId"}]
           description: The id of the test released; its releases are one list, numbered from 1.
@@ -2137,7 +2146,6 @@ components:
         released_by: {type: string}
         pc: {type: string, description: "The PC's name, as the release file records it."}
         machine_id: {$ref: "#/components/schemas/MachineId"}
-        numbered_before_releases: {type: boolean}
         missing: {$ref: "#/components/schemas/Missing"}
     ReleaseMultipart:
       $ref: "#/components/schemas/MultipartBody"
@@ -2273,14 +2281,13 @@ components:
       type: object
       description: |
         data_format.md §4.5, as lists answer it: the Run without phases, files, missing,
-        bench_values and extra. A format-1 run (one recorded without the board identity)
-        belongs to the board with no part number and no revision, whatever `part_number` and
-        `board_revision` it recorded: those stay as recorded, shown as information.
+        bench_values and extra.
       required: [format_version, run_id, serial, test, test_id, complete, machine_id, draft]
       properties:
         format_version:
           allOf: [{$ref: "#/components/schemas/FormatVersion"}]
-          description: 2; 1 for a run recorded without the board identity.
+          const: 2
+          description: "2: any other value is `400 bad_request`, details.known 2."
         project_id:
           allOf: [{$ref: "#/components/schemas/ProjectId"}]
           description: Optional in a push (it must equal the path's); always in an answer.
@@ -2305,9 +2312,6 @@ components:
         firmware_version:
           type: string
           description: The firmware on the board when it ran; the run's, not the board's (a board can be flashed again).
-        lot:
-          type: string
-          description: Format 1 only, the lot such a run recorded, kept as it was. A format-2 run does not send it (the lot is the board's); one that does is `400 bad_request`.
         started: {$ref: "#/components/schemas/Time"}
         ended:
           allOf: [{$ref: "#/components/schemas/Time"}]
@@ -2423,8 +2427,8 @@ components:
       properties:
         name: {type: string}
         ord: {type: integer, minimum: 1, description: Place among the run's measurements.}
-        value_num: {type: number}
-        value_text: {type: string}
+        value_num: {type: number, description: "The value when it is a number; absent for a truth, a list, a table or a text."}
+        value_text: {type: string, description: "The value when it is a text; TRUE or FALSE for a truth (never a number: E2 finds it by its name, never by a bound); the exact digits of an integer a double cannot hold; NaN, Infinity or -Infinity. A list or a table has neither field."}
         units: {type: string}
         outcome: {type: string, enum: [PASS, FAIL, UNSET, PARTIALLY_SET, SKIPPED]}
         validators:
@@ -2484,8 +2488,8 @@ components:
         status: {type: string, enum: [saved, already]}
         run_id: {$ref: "#/components/schemas/RunId"}
         serial: {type: string, description: "The board the run was filed under, in its stored spelling."}
-        part_number: {type: string, description: "The board's, in its stored spelling; absent: none (always, for a format-1 run)."}
-        board_revision: {type: string, description: "The board's, in its stored spelling; absent: none (always, for a format-1 run)."}
+        part_number: {type: string, description: "The board's, in its stored spelling; absent: none."}
+        board_revision: {type: string, description: "The board's, in its stored spelling; absent: none."}
         test_id:
           allOf: [{$ref: "#/components/schemas/TestId"}]
           description: The test the run was filed under.
@@ -2509,7 +2513,9 @@ components:
       description: data_format.md §4.9. Entries are added, never replaced; data is computed from them.
       required: [format_version, run_id, entries]
       properties:
-        format_version: {$ref: "#/components/schemas/FormatVersion"}
+        format_version:
+          allOf: [{$ref: "#/components/schemas/FormatVersion"}]
+          const: 1
         run_id: {$ref: "#/components/schemas/RunId"}
         entries:
           type: array
@@ -2577,14 +2583,14 @@ components:
       type: object
       description: |
         data_format.md §4.10. Identified by kind, the board (serial, part_number,
-        board_revision) and name. A format-1 artifact belongs to the board with no part number
-        and no revision, as a format-1 run does. In the list, without info and content. It has
+        board_revision) and name. In the list, without info and content. It has
         no mimetype: a part's Content-Type follows its name's extension (data_format.md §3.3).
       required: [format_version, kind, serial, name, sha256, machine_id, updated_at]
       properties:
         format_version:
           allOf: [{$ref: "#/components/schemas/FormatVersion"}]
-          description: 2; 1 for an artifact recorded without the board identity.
+          const: 2
+          description: "2: any other value is `400 bad_request`, details.known 2."
         kind: {$ref: "#/components/schemas/ArtifactKind"}
         serial: {type: string, description: "The board's serial; '' for an export, always project-level. An export with a serial, or a report or draft without one, is `400 bad_request`."}
         part_number: {type: string, description: "The board's part number; absent: none, and always absent for a project-level export."}
@@ -2694,8 +2700,8 @@ components:
       description: |
         data_format.md §4.11. A board of a project: its part number, its revision and its
         serial together (two boards may share a serial); a new revision is a new board. The
-        board with neither a part number nor a revision is the "no part number" group: every
-        format-1 result, and the runs of a project that made both optional. lot
+        board with neither a part number nor a revision is the "no part number" group: the
+        runs of a project that made both optional. lot
         and details come from the current entries, never replaced, as an annotation's data
         does. A board comes into being with its first run (E1), entry (E15) or report or draft
         (E10), and is never removed.
@@ -2703,6 +2709,7 @@ components:
       properties:
         format_version:
           allOf: [{$ref: "#/components/schemas/FormatVersion"}]
+          const: 2
           description: "2."
         serial: {type: string, description: As first stored.}
         part_number: {type: string, description: "As first stored; absent: none."}
@@ -2812,6 +2819,7 @@ components:
       properties:
         format_version:
           allOf: [{$ref: "#/components/schemas/FormatVersion"}]
+          const: 2
           description: "2."
         board:
           allOf: [{$ref: "#/components/schemas/Board"}]
@@ -2874,7 +2882,9 @@ components:
       type: object
       required: [format_version, machine_id]
       properties:
-        format_version: {$ref: "#/components/schemas/FormatVersion"}
+        format_version:
+          allOf: [{$ref: "#/components/schemas/FormatVersion"}]
+          const: 1
         machine_id: {$ref: "#/components/schemas/MachineId"}
         label:
           type: string
@@ -2998,8 +3008,7 @@ components:
       type: object
       description: |
         One artifact name by its kind, its board and its name, as E12 names it: the board's own
-        names as stored (a format-1 artifact's board has no part number and no revision), absent
-        parts left out; a project-level export has serial "".
+        names as stored, absent parts left out; a project-level export has serial "".
       required: [kind, serial, name]
       properties:
         kind: {$ref: "#/components/schemas/ArtifactKind"}
@@ -3079,7 +3088,9 @@ components:
         In the list, without manifest.
       required: [format_version, kind, id, version, content_sha256, contains_code, archive]
       properties:
-        format_version: {$ref: "#/components/schemas/FormatVersion"}
+        format_version:
+          allOf: [{$ref: "#/components/schemas/FormatVersion"}]
+          const: 1
         kind: {$ref: "#/components/schemas/LibraryKind"}
         id: {type: string}
         version: {type: string}

@@ -36,18 +36,16 @@ Qt-free.
 
 from __future__ import annotations
 
-import calendar
 import hashlib
 import json
 import time
 import unicodedata
 from collections.abc import Callable, Collection
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from . import evidence_api_cache, evidence_artifact_generations, evidence_outbox, server_certificate
 from .evidence_api_cache import (
@@ -57,6 +55,7 @@ from .evidence_api_cache import (
     place_run,
     sha256_of,
 )
+from .evidence_api_entry import ApiEntry, endpoint_of
 from .evidence_api_http import (
     HAVE_IN_QUERY,
     Answer,
@@ -79,13 +78,13 @@ from .evidence_api_push import (
     save_board_entries,
 )
 from .evidence_api_run import board_key as _key
-from .evidence_api_run import manifest_of, run_info
+from .evidence_api_run import epoch, manifest_of, run_info
 from .evidence_api_search import artifacts
 from .evidence_api_search import runs as search_runs
 from .evidence_board import board_of, segments
 from .evidence_index import info_of_report
 from .evidence_local_staging import LocalStaging
-from .evidence_remote_cache import default_cache_dir, flag
+from .evidence_remote_cache import default_cache_dir
 from .evidence_shared_layout import check_new_key
 from .evidence_shared_manifest import annotation_of
 from .evidence_store import (
@@ -111,26 +110,6 @@ from .evidence_trash import RETENTION_DAYS, Deletion, TrashItem, require_reason
 _ARTIFACT_KINDS = ("report", "export", "draft")
 #: ``ctx.memo`` slots: one board's E5 answer, one run's E3 answer and its cached folder.
 _BOARD, _RUN = "evidence_api.board", "evidence_api.run"
-
-
-def _endpoint(params: dict[str, Any]) -> ApiEndpoint:
-    """An endpoint from a config entry's declared params (never the credential, never Accept
-    any certificate: this PC's, asked by the wire before each call, :mod:`server_certificate`)."""
-    base_url = str(params.get("base_url") or "").strip()
-    if not base_url:
-        raise EvidenceError("invalid", "the web server needs an address")
-    try:
-        timeout = float(str(params.get("timeout") or 30).strip())
-    except (TypeError, ValueError):
-        raise EvidenceError("invalid", f"not a timeout: {params.get('timeout')!r}") from None
-    return ApiEndpoint(
-        base_url=base_url,
-        tls=flag(params, "tls", True),
-        insecure=flag(params, "insecure", False),
-        ca_bundle=str(params.get("ca_bundle") or ""),
-        timeout_s=timeout,
-        proxy=str(params.get("proxy") or ""),
-    )
 
 
 def _serial(key: str) -> str:
@@ -159,20 +138,13 @@ def _entry(e: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in e.items() if k != "current"}
 
 
-def _epoch(stamp: Any) -> float:
-    try:
-        return float(calendar.timegm(time.strptime(str(stamp), "%Y-%m-%dT%H:%M:%SZ")))
-    except ValueError:
-        return 0.0
-
-
 def _shown(stamp: Any) -> str:
     """A time of an answer as a listing row shows one (the folder stores' spelling)."""
-    return _format_mtime(_epoch(stamp)) if stamp else ""
+    return _format_mtime(epoch(stamp)) if stamp else ""
 
 
 @register
-class ApiStore(ApiSearch, LocalStaging):
+class ApiStore(ApiSearch, ApiEntry, LocalStaging):
     """``backend: http``: the evidence of the web server, which speaks the JSON API."""
 
     ID = "http"
@@ -197,6 +169,8 @@ class ApiStore(ApiSearch, LocalStaging):
     #: asks for to compute the key a token is filed under.
     ENDPOINT_PARAMS = ("base_url",)
     SECRET_LABEL = "Token"
+    #: *Test sign-in* shows the server's own sentence (:mod:`evidence_sign_in`).
+    WORDS_ITS_REFUSALS = True
     #: What *Check access* proves here: the login, and nothing written (it reads ``/info``).
     ACCESS_PROBED = frozenset({"list"})
     CAPABILITIES = frozenset({"read", "write", "sweep"})
@@ -250,49 +224,10 @@ class ApiStore(ApiSearch, LocalStaging):
     ) -> ApiStore:
         if machine_id is None:
             raise EvidenceError("invalid", "the web server needs a machine_id")
-        endpoint = _endpoint(spec.get("params") or {})
+        endpoint = endpoint_of(spec.get("params") or {})
         return cls(
             endpoint, machine_id=machine_id, project_root=project_root, credentials=credentials
         )
-
-    @classmethod
-    def endpoint_identity(cls, spec: dict[str, Any]) -> str:
-        try:
-            return _endpoint(spec.get("params") or {}).identity
-        except EvidenceError:
-            return ""
-
-    #: The identity names a server and nothing below it, so it is the sign-in's key too.
-    credential_key = endpoint_identity
-
-    @classmethod
-    def credential_params(cls, key: str) -> dict[str, str]:
-        """The inverse of :meth:`credential_key`: what the credentials editor fills its fields
-        with when the user picks a saved sign-in (``{}`` for a key that is not one of this
-        backend's). The key says nothing about TLS: the address comes back as ``https://``."""
-        try:
-            parts = urlsplit(key)
-        except ValueError:
-            return {}
-        if parts.scheme != cls.ID or not parts.netloc:
-            return {}
-        prefix = parts.path.strip("/")
-        return {"base_url": f"https://{parts.netloc}/" + (f"{prefix}/" if prefix else "")}
-
-    @classmethod
-    def sync_params(cls, spec: dict[str, Any]) -> dict[str, Any]:
-        """This entry's server as the parameters a project's origin record reconnects with
-        (:func:`project_transport.source_for`); never a credential, never Accept any
-        certificate (this PC's, read when it connects)."""
-        endpoint = _endpoint(spec.get("params") or {})
-        return {
-            "base_url": endpoint.base_url,
-            "tls": endpoint.tls,
-            "insecure": endpoint.insecure,
-            "ca_bundle": endpoint.ca_bundle,
-            "timeout_s": endpoint.timeout_s,
-            "proxy": endpoint.proxy,
-        }
 
     def latency_class(self) -> str:
         return "remote"
@@ -875,29 +810,33 @@ class ApiStore(ApiSearch, LocalStaging):
     # -- reach -------------------------------------------------------------------------------
 
     def check_access(self, ctx: OpContext | None = None) -> AccessReport:
-        """``/info`` with this PC's login, nothing written: whether the server answers, which
-        API it speaks, and what the login's roles let it do."""
-        start = time.perf_counter()
+        """:meth:`sign_in`, a failure reported line by line as the other storages' is."""
         try:
-            with self._op(ctx):
-                info = self.io.call("getInfo", "GET", ("info",)).data
-                self._ready_checked = False
-                self._ready()
+            return self.sign_in(ctx)
         except EvidenceError as exc:
             reachable = exc.kind not in ("unreachable", "timeout")
             return AccessReport(
                 reachable, False, False, False, False, None, None, [str(exc)], self.ACCESS_PROBED
             )
+
+    def sign_in(self, ctx: OpContext | None = None) -> AccessReport:
+        """``/info`` with this PC's login, nothing written: whether the server answers, which
+        API it speaks, and what the login's roles let it do. A failure raises (a refused token
+        is one sentence, as a password FTPS refuses)."""
+        start = time.perf_counter()
+        with self._op(ctx):
+            answer = self.io.call("getInfo", "GET", ("info",))
+            self._ready_checked = False
+            self._ready()
         elapsed = (time.perf_counter() - start) * 1000
+        info = answer.data
         user = info.get("user") if isinstance(info.get("user"), dict) else {}
         roles = {str(r) for r in user.get("roles") or []}
+        as_shown = answer.hide(", ".join(sorted(roles))) or "no role"
         skew = None
-        try:
+        with suppress(ValueError):
             at = datetime.fromisoformat(str(info.get("server_time")).replace("Z", "+00:00"))
             skew = at.timestamp() - datetime.now(timezone.utc).timestamp()
-        except ValueError:
-            pass
-        notes = [f"Signed in as {user.get('name', '?')} ({', '.join(sorted(roles)) or 'no role'})."]
         return AccessReport(
             True,
             True,
@@ -906,11 +845,9 @@ class ApiStore(ApiSearch, LocalStaging):
             "manager" in roles,
             elapsed,
             skew,
-            notes,
+            [f"Signed in as {user.get('name', '?')} ({as_shown})."],
             self.ACCESS_PROBED,
         )
-
-    sign_in = check_access
 
 
 # ---------------------------------------------------------------------------
@@ -980,7 +917,7 @@ def _trashed(item: dict[str, Any], what: str, retention_days: int) -> TrashItem:
         deleted_by=str(item.get("deleted_by_name", "")),
         machine_id=str(item.get("deleted_bench", "")),
         station=str(item.get("deleted_station", "")),
-        deleted_at=_epoch(item.get("deleted_at")),
+        deleted_at=epoch(item.get("deleted_at")),
         was_current=bool(item.get("deleted_was_current")),
         files=(),  # nothing of it is a file in a folder here: the server keeps it
         place="",

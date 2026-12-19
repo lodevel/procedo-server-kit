@@ -9,7 +9,8 @@ share it word for word; a backend adds its endpoint, its params and its own word
 (:meth:`ServerTreeStore._missing_folder_note`, :meth:`ServerTreeStore._capability_notes`).
 
 * **A missing base path is reported, never created** (``_mkdir_safe``), so a mistyped
-  ``base_path`` cannot quietly grow a second, empty store.
+  ``base_path`` cannot quietly grow a second, empty store. The one Bench chose itself, in the
+  project's own folder on the server, is made when it is chosen (:func:`create_folder`).
 * **Check access** proves list, write, rename and delete in the evidence folder; **sign_in**
   proves the credential and the base path and writes nothing.
 * **An artifact's cached copy is revalidated** against the server's size and second
@@ -22,21 +23,90 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
-from .evidence_owner import check_owner
+from .evidence_owner import FOREIGN, check_owner, mark_owner
 from .evidence_remote_cache import RemoteCachedStore
 from .evidence_shared_layout import _PROBE
-from .evidence_store import Absent, AccessReport, EvidenceError, OpContext
+from .evidence_store import (
+    Absent,
+    AccessReport,
+    EvidenceError,
+    OpContext,
+)
 from .evidence_store_fs import os_error
 from .evidence_store_fs_shared import SKEW_WARN_S
-from .evidence_tree import make_dirs
+from .evidence_tree import TreeIO, make_dirs, missing_root
 
 log = logging.getLogger(__name__)
 
 
+def create_folder(
+    store: ServerTreeStore, project_id: str, ctx: OpContext | None = None, *, make: bool = True
+) -> bool:
+    """Create the project's own evidence folder in its folder on the server and mark it as this
+    project's: ``evidence_store_fs_shared.create_folder`` for a server, at the same moments. The
+    caller knows it is the project's own by this PC's record
+    (``evidence_config.is_in_server_project``); whose project is there NOW is asked of the
+    server first (:func:`_refuse_other_project`). Made through a tree rooted at the project's
+    folder, over the store's own connections, as a tree never makes its own root. *make* and the
+    answer are ``evidence_store_fs_shared.create_folder``'s."""
+    cancel = (ctx or OpContext()).cancel
+    home = store.root.parent
+    project = store._TREE(replace(store.endpoint, base_path=str(home)), pool=store.io.pool)
+    try:
+        with project.operation(cancel):
+            _refuse_other_project(project, home, project_id)
+            missing = not project.is_dir(store.root)
+            if missing and not make:
+                raise missing_root(store.io)
+            make_dirs(project, home, store.root)
+        if make:
+            store._marked.clear()  # as there: chosen now
+        with store.io.operation(cancel):
+            mark_owner(store, project_id)
+    except OSError as exc:
+        raise os_error(exc) from exc
+    return missing
+
+
+def _refuse_other_project(tree: TreeIO, home: PurePosixPath, project_id: str) -> None:
+    """Refuse (``foreign``) the project folder *home* when its own configuration names another
+    project: since this PC last synced, its folder may have been deleted and another project put
+    at the same path. One that cannot be read proves nothing, so nothing is made there."""
+    from . import project_origin  # it imports the local state, which this layer does not need
+
+    try:
+        found = project_origin.project_id_of(tree.read_bytes(home / project_origin.CONFIG_FILE))
+    except (OSError, EvidenceError) as exc:
+        failure = exc if isinstance(exc, EvidenceError) else os_error(exc)
+        raise EvidenceError(
+            failure.kind,
+            f"the configuration of the project in {home} on the server could not be read "
+            f"({failure}), so no results folder was made there",
+        ) from exc
+    if found != project_id:
+        raise EvidenceError(
+            FOREIGN,
+            f"{home} on the server now holds another project ({found}), not this one "
+            f"({project_id}), so no results folder was made there",
+        )
+
+
 class ServerTreeStore(RemoteCachedStore):
     """The shared layout on a server tree (see the module note)."""
+
+    def in_project(self) -> bool:
+        """Whether the base path is the project's own ``evidence`` folder in its folder on the
+        server (``evidence_config.is_in_server_project``). Reads this PC alone."""
+        from . import evidence_config  # it imports the backends
+
+        return bool(
+            self.spec
+            and self.project_root
+            and evidence_config.is_in_server_project(self.spec, self.project_root)
+        )
 
     def _missing_folder_note(self) -> str:
         """What a sign-in test says when the base path is not on the server."""
@@ -52,9 +122,7 @@ class ServerTreeStore(RemoteCachedStore):
         """mkdir -p below the root — but the ROOT is never created: a base path that is
         not there is a mistyped configuration, not a store to grow."""
         if not self.io.is_dir(self.root):
-            raise EvidenceError(
-                "not_found", f"the base path does not exist on the server: {self.root}"
-            )
+            raise os_error(missing_root(self.io))
         make_dirs(self.io, self.root, target)
 
     # -- access ---------------------------------------------------------------------

@@ -210,11 +210,17 @@ class SyncGateway:
         key = self.credential_key(backend, params)
         if not key or evidence_credentials.has_credential(key):
             return ""
+        where = server_settings.sign_in_label(backend, key)
+        if backend == project_transport.HTTP:
+            named = project_transport.source_endpoint(backend, params).base
+            other = server_settings.other_address_note(named)
+            if other:
+                return f"No sign-in is saved on this PC for {where}.{other}"
         hint = getattr(declared, "SIGN_IN_HINT", "") or (
             f"Add {evidence_config.sign_in_words(backend)} in Settings ▸ Server"
         )
         return (
-            f"No sign-in is saved on this PC for {server_settings.sign_in_label(backend, key)}. "
+            f"No sign-in is saved on this PC for {where}. "
             f"{hint}: a sign-in never travels with the project."
         )
 
@@ -281,9 +287,11 @@ class SyncGateway:
     def credential_key(self, backend: str, params: dict[str, Any]) -> str:
         """The key this endpoint's sign-in is filed under — the SERVER's, so one
         sign-in serves every folder on it. ``""`` for a transport that signs in
-        nowhere (a folder tree has no key)."""
+        nowhere (a folder tree has no key). A server that keeps projects itself answers from its
+        endpoint, never by building its source: that takes the TLS context (the certificates
+        read), and this is asked on the GUI thread (*Check access*, Open from server)."""
         if not self.has_folders(backend):
-            return str(self.source(backend, params).identity)
+            return str(project_transport.source_endpoint(backend, params).credential_key)
         return str(getattr(self.tree(backend, params), "credential_key", ""))
 
     def _tree_for(self, origin: Origin) -> TreeIO:
@@ -408,7 +416,7 @@ class SyncGateway:
         """
         return project_sync.status(Path(working_copy))
 
-    @project_sync_log.logged("Checkout", project_at=2)
+    @project_sync_log.logged("Checkout", place_at=2)
     def checkout(
         self,
         backend: str,
@@ -446,7 +454,14 @@ class SyncGateway:
         one working copy per project per PC, whichever app made it: *Open Project from
         Server* opens it rather than checking out over it. Local disk only (the copies'
         records); a share's copy is never one."""
-        key = self.credential_key(backend, params)
+
+        def server(params: dict[str, Any]) -> str:
+            """What names the server, http or https."""
+            if self.has_folders(backend):
+                return self.credential_key(backend, params)
+            return str(project_transport.source_endpoint(backend, params).identity)
+
+        key = server(params)
         wanted = PurePosixPath(str(base).replace("\\", "/"))
         root = project_local_state.working_copies_root()
         for folder in sorted(root.iterdir()) if root.is_dir() else ():
@@ -459,13 +474,13 @@ class SyncGateway:
             ):
                 continue
             try:
-                if self.credential_key(origin.backend, origin.params) == key:
+                if server(origin.params) == key:
                     return folder
             except EvidenceError:
                 continue
         return None
 
-    @project_sync_log.logged("Publish", project_at=3)
+    @project_sync_log.logged("Publish", place_at=3)
     def publish(
         self,
         working_copy: Path,
@@ -577,7 +592,8 @@ class SyncGateway:
     ) -> tuple[str, list[str]] | None:
         """Who holds the project's place at *base*: ``None`` when it is free (not there, or an
         empty folder), else the project id it declares (``""``: files and no project) and what
-        it holds, first names first. What a Move asks before it copies a byte."""
+        it holds, first names first. A place a publish could not make is refused
+        (:func:`project_sync.check_new_base`). What a Move asks before it copies a byte."""
         if not self.has_folders(backend):
             found, _identity = self._project_at(backend, params, base, ctx)
             return (found, [PurePosixPath(base).name]) if found else None
@@ -586,6 +602,8 @@ class SyncGateway:
         try:
             with project_sync_pass.operation(tree, ctx):
                 names = tree.list_names(root)
+                if names is None:
+                    project_sync.check_new_base(tree, root, backend)
                 held = sorted(name for name in names or [] if not name.endswith(".part"))
                 if not held:
                     return None
@@ -651,10 +669,9 @@ class SyncGateway:
             Path(working_copy), source, test, note, ctx=ctx, released_by=released_by
         )
 
-    def renames_on_server(self, working_copy: Path) -> bool:
-        """Whether a test of *working_copy* is renamed on its server (:meth:`rename_test`)
-        rather than here alone. Reads the local record only."""
-        origin = self.origin(working_copy)
+    def renames_on_server(self, origin: Origin | None) -> bool:
+        """Whether a test of the working copy whose record is *origin* (:meth:`origin`) is
+        renamed on its server (:meth:`rename_test`) rather than here alone. Reads nothing."""
         return origin is not None and not self.has_folders(origin.backend)
 
     # -- browsing --------------------------------------------------------------------
@@ -726,7 +743,7 @@ class SyncGateway:
         except OSError as exc:
             raise os_error(exc) from exc
 
-    @project_sync_log.logged("New folder", project_at=2)
+    @project_sync_log.logged("New folder", place_at=2)
     def make_folder(self, backend: str, params: dict[str, Any], folder: str) -> None:
         """Create ONE folder on the server; its parent must already be there.
 

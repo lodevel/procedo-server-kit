@@ -12,8 +12,8 @@ the server's identity and the project:
   (:func:`held`, the read's ``have``), so its bytes travel once, and a file the folder lacks
   comes with the next read that the server can give it in (a file put back on its storage).
 * **An artifact** is its file (a draft: its content) with its record written beside it as its
-  sidecar, each in the bytes the app itself writes them (:data:`RECORD_BYTES`): the API keeps
-  a record and a draft as JSON objects, not as files. A report the server keeps without its
+  sidecar, each in the bytes the app itself writes them (``report_export.RECORD_BYTES``, on the
+  same OS): the API keeps a record and a draft as JSON objects, not as files. A report the server keeps without its
   page (:func:`without_page`) is its record alone.
 
 Qt-free.
@@ -22,11 +22,9 @@ Qt-free.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import secrets
 import shutil
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -36,19 +34,10 @@ from .evidence_missing import DAMAGED, MISSING, NOT_FOUND, UNREACHABLE
 from .evidence_remote_cache import CACHE_MARK, record_missing
 from .evidence_shared_manifest import MANIFEST
 from .evidence_store import EvidenceError, no_page
-from .evidence_store_fs import _read_json, _sidecars
+from .evidence_store_fs import _sidecars, read_json_file
 from .evidence_tree import safe_relative
 from .paths import rmtree
-from .report_export import sidecar_bytes, text_file_bytes
-
-#: A record or a draft in the bytes the app writes it: a report's sidecar
-#: (``run_report._report_bytes``), an export's (``report_export.sidecar_bytes``) and a draft
-#: (``result_annotations.save_global_draft``). Store then read back gives those bytes back.
-RECORD_BYTES: dict[str, Callable[[Any], bytes]] = {
-    "report": lambda data: text_file_bytes(json.dumps(data, indent=2)),
-    "export": sidecar_bytes,
-    "draft": lambda data: text_file_bytes(json.dumps(data, indent=2)),
-}
+from .report_export import RECORD_BYTES
 
 
 def held(local: Path) -> list[str]:
@@ -57,7 +46,7 @@ def held(local: Path) -> list[str]:
     if not local.is_dir():
         return []
     found = []
-    for entry in _read_json(local / MANIFEST).get("files") or []:
+    for entry in read_json_file(local / MANIFEST).get("files") or []:
         try:
             path = local.joinpath(*safe_relative(str(entry.get("name", "")), "posix"))
             if path.stat().st_size == entry.get("size"):
@@ -103,7 +92,7 @@ def place_run(local: Path, run: dict[str, Any], parts: dict[str, bytes]) -> None
 def _brings_more(local: Path, run: dict[str, Any], parts: dict[str, bytes]) -> bool:
     """Whether a read of a folder lacking files may place one: it carries the right bytes of
     a file the folder lacks, or a file the server did not answer for is asked again."""
-    recorded = _read_json(local / MISSING)
+    recorded = read_json_file(local / MISSING)
     if UNREACHABLE in recorded.values():
         return True
     for f in run.get("files") or []:

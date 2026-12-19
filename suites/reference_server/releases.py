@@ -39,7 +39,6 @@ from .validate import (
     format_version,
     name_key,
     nfc,
-    opt_bool,
     opt_int,
     opt_pattern,
     opt_str,
@@ -62,7 +61,6 @@ REQUEST_FIELDS = (  # read from a P10 body; every other field is kept as sent
     "released_at",
     "released_by",
     "machine_id",
-    "numbered_before_releases",
     "pc",
     "files",
     "documents",
@@ -185,7 +183,6 @@ def release(call: Call) -> Answer:
     for key in ("note", "released_by", "pc"):
         opt_str(body, key, where)
     opt_pattern(body, "machine_id", where, MACHINE_ID, "8 lower-case hex digits")
-    opt_bool(body, "numbered_before_releases", where)
     version = opt_int(body, "version", where, minimum=1) if importing else None
     released_at = opt_time(body, "released_at", where) if importing else None
     released_as = opt_str(body, "test", where, empty=False) if importing else None
@@ -245,11 +242,9 @@ def release(call: Call) -> Answer:
         "fingerprint": fingerprint,
         "content": content,
     }
-    for key in ("note", "released_by", "pc", "machine_id", "numbered_before_releases"):
+    for key in ("note", "released_by", "pc", "machine_id"):
         if body.get(key) is not None:
             made[key] = body[key]
-    if state.broken("5.4.numbered-before-releases"):
-        made.pop("numbered_before_releases", None)
     made["released_at"] = released_at or state.now()
     for key, value in body.items():
         if key not in REQUEST_FIELDS and value is not None:

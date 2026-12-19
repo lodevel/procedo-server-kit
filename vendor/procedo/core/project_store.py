@@ -132,13 +132,15 @@ def unpack(data: bytes) -> dict[str, bytes]:
 class FileRef:
     """One project file as a storage holds it: a text document with its text, or a binary file
     whose bytes :meth:`ProjectSource.fetch` brings, from the storage ``store_id`` names on a
-    server that keeps files in several (``None``: its only one, or the active one)."""
+    server that keeps files in several (``None``: its only one, or the active one). ``mtime``:
+    when the storage stored this version, shown and never compared (0: not told)."""
 
     path: str
     version: str
     size: int
     text: str | None = None
     store_id: int | None = None
+    mtime: float = field(default=0.0, compare=False)
 
 
 def file_ref(path: str, data: bytes) -> FileRef:
@@ -187,7 +189,6 @@ class ReleaseRecord:
     released_by: str = ""
     pc: str = ""
     machine_id: str = ""
-    numbered_before_releases: bool = False
 
 
 @dataclass(frozen=True)

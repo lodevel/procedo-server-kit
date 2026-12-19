@@ -37,7 +37,7 @@ def _quiet(read) -> str:
 def operator_name() -> str:
     """The person at this PC: the operator chosen in the app (what a run records as its
     operator), else the login name."""
-    current = _quiet(lambda: app_settings.load_app_settings().get("current"))
+    current = _quiet(lambda: app_settings.typed("current", str, ""))
     return current or _quiet(getpass.getuser)
 
 

@@ -13,21 +13,21 @@ unchanged, because they are written over the tree.
 * **The credential, the key file and the pin are never params**: they reach the store as the
   injected lookup every backend is handed (an :class:`evidence_store.SignIn`), keyed by the
   server's address (:meth:`credential_key`, host and port).
-* **Optional.** paramiko is the ``sftp`` extra: without it this backend does not register,
-  so no picker offers SFTP, and an entry naming it reads "sftp (not installed)"
-  (:func:`evidence_config.unknown_type`), untouched.
+* **Its module is installed apart** (paramiko, :mod:`extra_modules`): every picker offers SFTP,
+  and says when the module is missing.
 
 Registered by import side effect, exactly as the FTPS backend is.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any
 from urllib.parse import urlsplit
 
 from .evidence_server_store import ServerTreeStore
 from .evidence_sftp import SftpTree
-from .evidence_sftp_conn import SftpEndpoint, paramiko_available
+from .evidence_sftp_conn import SftpEndpoint
 from .evidence_store import AccessReport, EvidenceError, OpContext, ParamSpec, register
 
 ID = "sftp"
@@ -50,8 +50,23 @@ def _endpoint(params: dict[str, Any]) -> SftpEndpoint:
         port=port,
         base_path=base_path,
         user=str(params.get("user") or ""),
-        timeout_s=float(params.get("timeout_s") or 30.0),
+        timeout_s=timeout_of(params),
     )
+
+
+def timeout_of(params: dict[str, Any]) -> float:
+    """An entry's ``timeout_s``: seconds above 0, a number or its text; 30 when it is left out
+    or empty. ``EvidenceError("invalid")`` for anything else — the Evidence page's check too."""
+    raw = params.get("timeout_s")
+    if raw is None or raw == "":
+        return 30.0
+    try:
+        seconds = float(str(raw).strip())
+    except ValueError:
+        seconds = math.nan
+    if not (math.isfinite(seconds) and seconds > 0):
+        raise EvidenceError("invalid", f"timeout_s: {raw!r} is not a number of seconds above 0")
+    return seconds
 
 
 def sftp_params(endpoint: SftpEndpoint) -> dict[str, Any]:
@@ -76,11 +91,16 @@ class SftpStore(ServerTreeStore):
         ParamSpec("base_path", "Base path on the server", "str", True, ""),
         ParamSpec("user", "User", "str", True, None),
     ]
+    #: What the store reads beside its fields (no field shows it): how long each step of a
+    #: connection may wait, in seconds, as its reconnect parameters write it (:func:`sftp_params`).
+    READ_PARAMS = ("timeout_s",)
     TYPE_LABEL = "SFTP server"
     ENDPOINT_PARAMS = ("host", "port", "base_path")
     #: The sign-in box offers "Sign in with: Password / Key file" and the server's key
     #: (``bench/sftp_sign_in.py``) for a backend that says so.
     SIGNS_IN_WITH_KEY = True
+    #: *Test sign-in* shows the transport's own sentence (:mod:`evidence_sign_in`).
+    WORDS_ITS_REFUSALS = True
     read_parallelism = 2
     #: SFTP listings are structured and never localized: ``query`` is always there.
     CAPABILITIES = frozenset({"read", "write", "sweep", "query"})
@@ -123,5 +143,4 @@ class SftpStore(ServerTreeStore):
             raise
 
 
-if paramiko_available():  # without the extra nothing registers, so nothing offers SFTP
-    register(SftpStore)
+register(SftpStore)

@@ -29,15 +29,16 @@ Qt-free.
 
 from __future__ import annotations
 
-import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from . import atomic_write
 from .api_session import ApiSession
 from .evidence_api_http import HAVE_IN_QUERY, Answer, ApiError
+from .evidence_api_run import epoch
 from .evidence_store import EvidenceError, OpContext
+from .library_entry import SHA_HEX
 from .project_api_blobs import ApiBlobs
 from .project_origin import CONFIG_FILE, project_id_of
 from .project_store import (
@@ -65,7 +66,6 @@ from .project_store import (
 )
 
 PROJECT_FORMAT = 1
-_SHA_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 #: How ``missing`` names the bundle's archive (``data_format.md`` §4.2).
@@ -187,7 +187,7 @@ class ApiProjectSource:
         return _optional(
             bundle_id=manifest["id"],
             bundle_version=manifest["version"],
-            bundle_sha256=sha if isinstance(sha, str) and _SHA_HEX.fullmatch(sha) else None,
+            bundle_sha256=sha if isinstance(sha, str) and SHA_HEX.fullmatch(sha) else None,
         )
 
     # -- what the server answers --------------------------------------------------------------
@@ -201,6 +201,7 @@ class ApiProjectSource:
             int(obj["size"]),
             text if isinstance(text, str) else None,
             store if isinstance(store, int) and not isinstance(store, bool) else None,
+            epoch(obj.get("mtime")),
         )
 
     def _bundle(self, owner: str, obj: Any, ctx: OpContext | None) -> Bundle | None:
@@ -232,7 +233,6 @@ class ApiProjectSource:
             released_by=str(obj.get("released_by", "")),
             pc=str(obj.get("pc", "")),
             machine_id=str(obj.get("machine_id", "")),
-            numbered_before_releases=bool(obj.get("numbered_before_releases", False)),
         )
 
     def _releases(
@@ -256,7 +256,7 @@ class ApiProjectSource:
             draft=_draft(str(obj["test"]), obj.get("draft")),
         )
 
-    def _outcome(self, result: Mapping[str, Any]) -> Outcome:
+    def _outcome(self, result: Mapping[str, Any], hide: Callable[[str], str]) -> Outcome:
         current = result.get("current")
         return Outcome(
             path=str(result["path"]),
@@ -264,7 +264,7 @@ class ApiProjectSource:
             version=str(result.get("version", "")),
             current=self._file(str(result["path"]), current) if isinstance(current, dict) else None,
             kind=str(result.get("kind", "")),
-            message=str(result.get("message", "")),
+            message=hide(str(result.get("message", ""))),
             moved_evidence=tuple(result.get("moved_evidence") or ()),
         )
 
@@ -446,8 +446,6 @@ class ApiProjectSource:
             test=record.test,
         )
         body.update({"import": True, "version": record.version})
-        if record.numbered_before_releases:
-            body["numbered_before_releases"] = True
         segments = ("projects", project_id, "releases", record.test_id)
         with self.session.operation(ctx):
             store = self.session.store_id()
@@ -518,7 +516,7 @@ class ApiProjectSource:
                     for d in drafts
                 ]
             parts = self.blobs.parts(project_id, binaries, body, ctx)
-            data = self.session.call(
+            answer = self.session.call(
                 "pushChanges",
                 "POST",
                 "projects",
@@ -526,10 +524,11 @@ class ApiProjectSource:
                 "changes",
                 body=body,
                 parts=parts or None,
-            ).data
+            )
             self._sent(project_id, binaries)
+        results = answer.data.get("results") or []
         return Pushed(
-            str(data["token"]), tuple(self._outcome(r) for r in data.get("results") or [])
+            str(answer.data["token"]), tuple(self._outcome(r, answer.hide) for r in results)
         )
 
     def rename_test(
@@ -544,10 +543,10 @@ class ApiProjectSource:
         id) and its draft together, or nothing."""
         move = {"path": f"tests/{old}", "replaces_folder": dict(folder), "move_to": f"tests/{new}"}
         with self.session.operation(ctx):
-            data = self.session.call(
+            answer = self.session.call(
                 "pushChanges", "POST", "projects", project_id, "changes", body={"changes": [move]}
-            ).data
-        return self._outcome((data.get("results") or [{}])[0])
+            )
+        return self._outcome((answer.data.get("results") or [{}])[0], answer.hide)
 
     # -- bytes -----------------------------------------------------------------------------
 

@@ -36,6 +36,7 @@ from procedo.core import (
     export_packages,
     library_client,
     library_entry,
+    wording_sets,
 )
 from procedo.core.evidence_store import EvidenceError
 from procedo.core.library_api import ApiLibrary, holds_code
@@ -44,6 +45,7 @@ from procedo.core.project_actions import ACTIONS
 from procedo.core.project_store import PART_MAX
 
 BUNDLE, CONFIG, EXPORT = library_entry.BUNDLE, library_entry.CONFIG, library_entry.EXPORT
+WORDING, REPORT_TOOL = library_entry.WORDING, library_entry.REPORT_TOOL
 PROTOCOL = frozenset(name.split(".", 1)[1] for name in ACTIONS if name.startswith("library."))
 
 
@@ -69,11 +71,35 @@ def _export(folder: Path, item_id: str, version: str, body: bytes) -> None:
     (folder / "schema.json").write_text(json.dumps(schema), encoding="utf-8")
 
 
+def _wording(folder: Path, item_id: str, version: str, sentence: str) -> None:
+    folder.mkdir(parents=True)
+    french = {"Op_wait": {"text": [sentence]}}
+    (folder / "wording.fr.json").write_text(json.dumps(french), encoding="utf-8")
+    schema = {"package_id": item_id, "package_version": version, "kind": "wording"}
+    (folder / "schema.json").write_text(json.dumps(schema), encoding="utf-8")
+
+
+def _report_tool(folder: Path, item_id: str, version: str, program: str) -> None:
+    folder.mkdir(parents=True)
+    (folder / "run.py").write_text(program, encoding="utf-8")
+    schema = {
+        "package_id": item_id,
+        "package_version": version,
+        "kind": "tool",
+        "entry": "run.py",
+        "output": ".pdf",
+        "arguments": [],
+    }
+    (folder / "schema.json").write_text(json.dumps(schema), encoding="utf-8")
+
+
 #: kind -> (id, version, maker, its content on one PC, other content under the same name)
 ITEMS: dict[str, tuple[str, str, Callable, Any, Any]] = {
     BUNDLE: ("baseline", "3.1.0", _bundle, noise("wheel", 2 * PART_MAX), noise("other", 999)),
     CONFIG: ("acme", "2.0.0", _config, "<p>one</p>", "<p>two</p>"),
     EXPORT: ("sheet", "1.0.0", _export, b"PK\x03\x04 one", b"PK\x03\x04 two"),
+    WORDING: ("team", "1.0.0", _wording, "Patienter {duration}", "Attendre {duration}"),
+    REPORT_TOOL: ("summary", "1.0.0", _report_tool, "print('one')\n", "print('two')\n"),
 }
 
 
@@ -106,6 +132,9 @@ class Library:
         self.monkeypatch.setattr(config_manager, "get_configs_dir", lambda: root / "configs")
         self.monkeypatch.setattr(export_packages, "local_exports_dir", lambda: root / "exports")
         self.monkeypatch.setattr(export_packages, "local_reports_dir", lambda: root / "reports")
+        self.monkeypatch.setattr(wording_sets, "local_wording_dir", lambda: root / "wording")
+        tools = root / "report_tools"
+        self.monkeypatch.setattr(export_packages, "local_report_tools_dir", lambda: tools)
         return root
 
 

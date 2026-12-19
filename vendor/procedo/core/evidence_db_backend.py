@@ -17,6 +17,7 @@ from typing import Any
 from .evidence_search import RUN_FILTERS
 from .evidence_search_choices import DATABASE_CHOICES
 from .evidence_store import ParamSpec, register
+from .sign_in_protection import Protection
 
 
 def _store() -> type:
@@ -24,6 +25,11 @@ def _store() -> type:
     from .evidence_store_db import DatabaseStore
 
     return DatabaseStore
+
+
+#: An entry's port and database when it names none: what the Evidence page shows and accepts,
+#: and what the connection then uses (:meth:`evidence_db_conn.DbEndpoint.from_params`).
+DEFAULT_PORT, DEFAULT_DBNAME = "5432", "procedo"
 
 
 @register
@@ -34,8 +40,8 @@ class DatabaseBackend:
     ID = "postgres"
     PARAMS = [
         ParamSpec("host", "Host", "str", True, None),
-        ParamSpec("port", "Port", "str", False, "5432"),
-        ParamSpec("dbname", "Database", "str", True, "procedo"),
+        ParamSpec("port", "Port", "str", False, DEFAULT_PORT),
+        ParamSpec("dbname", "Database", "str", True, DEFAULT_DBNAME),
         ParamSpec("ca_bundle", "CA bundle (optional)", "str", False, ""),
         ParamSpec(
             "insecure",
@@ -90,6 +96,10 @@ class DatabaseBackend:
     @classmethod
     def credential_key(cls, spec: dict[str, Any]) -> str:
         return _store().credential_key(spec)
+
+    @classmethod
+    def protection_of(cls, spec: dict[str, Any]) -> Protection:
+        return _store().protection_of(spec)
 
     @classmethod
     def sync_params(cls, spec: dict[str, Any]) -> dict[str, Any]:

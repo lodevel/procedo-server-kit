@@ -18,7 +18,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .evidence_sftp_conn import paramiko_available
 from .evidence_store import EvidenceError
 from .evidence_tree import TreeIO
 from .project_origin import Origin
@@ -87,18 +86,16 @@ def _filesystem_tree(params: dict[str, Any], _credentials: Credentials | None) -
 
 register_tree(FTPS, _ftps_tree)
 register_tree(FILESYSTEM, _filesystem_tree)
-if paramiko_available():  # the ``sftp`` extra: without it no picker offers SFTP
-    register_tree(SFTP, _sftp_tree)
+register_tree(SFTP, _sftp_tree)
 
 #: Backend name -> what builds its :class:`project_store.ProjectSource` out of an origin
 #: record's parameters.
 SOURCE_FACTORIES: dict[str, SourceFactory] = {}
 
 
-def _api_source(params: dict[str, Any], credentials: Credentials | None) -> Any:
-    from .api_session import ApiSession
+def _api_endpoint(params: dict[str, Any]) -> Any:
+    """The web server at *params*; its wire checks its flags at a call."""
     from .evidence_api_http import ApiEndpoint
-    from .project_store_api import ApiProjectSource
 
     try:
         endpoint = ApiEndpoint(**without_choice(params))  # the switch is this PC's alone
@@ -106,18 +103,38 @@ def _api_source(params: dict[str, Any], credentials: Credentials | None) -> Any:
         raise EvidenceError(
             "invalid", f"the origin record's parameters are not an endpoint: {exc}"
         ) from exc
-    return ApiProjectSource(ApiSession(endpoint, credentials), cache_dir())
+    return endpoint
+
+
+def _api_source(params: dict[str, Any], credentials: Credentials | None) -> Any:
+    from .api_session import ApiSession
+    from .project_store_api import ApiProjectSource
+
+    return ApiProjectSource(ApiSession(_api_endpoint(params), credentials), cache_dir())
+
+
+def _db_endpoint(params: dict[str, Any]) -> Any:
+    """The evidence database at *params*, the record's typed fields (``sync_params``), as FTPS's
+    and the web server's are read."""
+    from .evidence_db_conn import DbEndpoint
+
+    try:
+        return DbEndpoint(**params)
+    except TypeError as exc:
+        raise EvidenceError(
+            "invalid", f"the origin record's parameters are not an endpoint: {exc}"
+        ) from exc
 
 
 def _db_source(params: dict[str, Any], credentials: Credentials | None) -> Any:
     """The evidence database's projects, with this PC's machine id, as its evidence store
-    connects (:meth:`evidence_store_db.DatabaseStore.from_config`)."""
+    connects (:meth:`evidence_store_db.DatabaseStore.from_endpoint`)."""
     from . import app_settings
     from .evidence_store_db import DatabaseStore
     from .project_store_db import DbProjectSource
 
-    store = DatabaseStore.from_config(
-        {"backend": POSTGRES, "params": params},
+    store = DatabaseStore.from_endpoint(
+        _db_endpoint(params),
         project_root=None,
         machine_id=app_settings.get_machine_id,
         credentials=credentials,
@@ -127,6 +144,14 @@ def _db_source(params: dict[str, Any], credentials: Credentials | None) -> Any:
 
 SOURCE_FACTORIES[HTTP] = _api_source
 SOURCE_FACTORIES[POSTGRES] = _db_source
+
+#: Backend name -> what reads a project source's endpoint out of an origin record's parameters,
+#: refusing what building the source refuses, without building it: a source takes the shared TLS
+#: context (the system's certificates the first time, a CA bundle's stat every time).
+SOURCE_ENDPOINTS: dict[str, Callable[[dict[str, Any]], Any]] = {
+    HTTP: _api_endpoint,
+    POSTGRES: _db_endpoint,
+}
 
 
 def _api_class() -> type:
@@ -171,6 +196,15 @@ def source_for(backend: str, params: dict[str, Any], credentials: Credentials | 
     if factory is None:
         raise EvidenceError("invalid", f"no project server for backend {backend!r}")
     return factory(params, credentials)
+
+
+def source_endpoint(backend: str, params: dict[str, Any]) -> Any:
+    """The endpoint the project source of *backend* at *params* would have (its ``identity``, its
+    sign-in's ``credential_key``), alone: no file, no certificate, safe on the GUI thread."""
+    endpoint = SOURCE_ENDPOINTS.get(backend)
+    if endpoint is None:
+        raise EvidenceError("invalid", f"no project server for backend {backend!r}")
+    return endpoint(params)
 
 
 def tree_for(origin: Origin, credentials: Credentials | None = None) -> TreeIO:

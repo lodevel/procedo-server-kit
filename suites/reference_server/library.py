@@ -8,11 +8,11 @@ by case is ``409 exists``: a PC's library folder (``<id>/<version>/`` on a Windo
 not hold both. Its archive is a reference to a storage, its ``api`` bytes kept under
 ``library`` in place of a project (§3.2); one the server cannot give is in ``missing``
 (``archive``). ``contains_code`` is the publisher's word, never checked against the archive
-(the server opens no archive), except that a ``capability``, ``wizard``, ``tool`` or
-``package`` always holds code, so one sent with ``false`` is refused; an item holding code is
-published only by a login with the ``publisher`` role. ``published_at`` and ``published_by``
-(the login) are the server's. The list leaves the manifest out; it is ordered by kind, id (by
-code point), then publication, oldest first.
+(the server opens no archive), except that a ``capability``, ``wizard``, ``tool``,
+``package`` or ``report_tool`` always holds code, so one sent with ``false`` is refused; an item
+holding code is published only by a login with the ``publisher`` role. ``published_at`` and
+``published_by`` (the login) are the server's. The list leaves the manifest out; it is ordered
+by kind, id (by code point), then publication, oldest first.
 """
 
 from __future__ import annotations
@@ -38,8 +38,20 @@ from .validate import (
     req_str,
 )
 
-KINDS = ("bundle", "config", "report", "export", "capability", "wizard", "skill", "tool", "package")
-ALWAYS_CODE = ("capability", "wizard", "tool", "package")
+KINDS = (
+    "bundle",
+    "config",
+    "report",
+    "report_tool",
+    "export",
+    "wording",
+    "capability",
+    "wizard",
+    "skill",
+    "tool",
+    "package",
+)
+ALWAYS_CODE = ("capability", "wizard", "tool", "package", "report_tool")
 ITEM_FORMAT = 1
 ANSWER_FIELDS = ("published_at", "published_by")
 
@@ -96,7 +108,7 @@ def get_item(call: Call) -> Answer:
     return Answer(obj, parts)
 
 
-def _checked(body: dict, kind: str, code_kinds: bool = True) -> dict:
+def _checked(body: dict, kind: str) -> dict:
     where = "library item"
     format_version(body, where, ITEM_FORMAT)
     if body.get("kind") != kind:
@@ -108,7 +120,7 @@ def _checked(body: dict, kind: str, code_kinds: bool = True) -> dict:
     opt_object(body, "manifest", where)
     opt_str(body, "requires_app", where)
     opt_pattern(body, "machine_id", where, MACHINE_ID, "8 lower-case hex digits")
-    if req_bool(body, "contains_code", where) is False and kind in ALWAYS_CODE and code_kinds:
+    if req_bool(body, "contains_code", where) is False and kind in ALWAYS_CODE:
         raise bad_request(f"A {kind} holds Python a PC would run: contains_code is true.")
     item = {
         key: copy.deepcopy(value)
@@ -123,7 +135,7 @@ def publish(call: Call) -> Answer:
     """L3: ``saved``, or ``already`` for the same content; ``409 version_exists`` else."""
     state, body = call.state, call.json()
     kind = _kind(call.params["kind"])
-    item = _checked(body, kind, not state.broken("5.16.contains-code-400"))
+    item = _checked(body, kind)
     by_any = state.broken("5.16.code-needs-publisher")
     if item["contains_code"] and "publisher" not in call.user.roles and not by_any:
         raise forbidden("An item holding code is published by a login with the publisher role.")

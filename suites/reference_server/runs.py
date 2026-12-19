@@ -75,9 +75,8 @@ def run_answer(state: State, project: Project, run: StoredRun, *, summary: bool)
     board = project.boards[run.board_key]
     obj["project_id"] = project.project_id
     obj["serial"] = board.serial
-    if obj["format_version"] >= 2:
-        _set(obj, "part_number", board.part_number)
-        _set(obj, "board_revision", board.board_revision)
+    _set(obj, "part_number", board.part_number)
+    _set(obj, "board_revision", board.board_revision)
     obj["pushed_at"] = run.pushed_at
     obj["current"] = is_current(project, run)
     if run.entries or broken("5.5.annotation-absent"):  # the fault: an empty one, not absent
@@ -170,7 +169,7 @@ def push_run(call: Call) -> Answer:
     broken = state.broken
     if broken("import.ignored-without"):
         importing = call.import_asked()
-    version = validate_run(run, lot_ok=broken("5.5.lot-format-2-400"))
+    validate_run(run)
     if run.get("project_id") not in (None, project_id) and not broken("E1.project-id-match"):
         raise bad_request("The run's project_id is not the path's.")
     if not call.importing():  # a well-formed bench's run: what a server registering its
@@ -206,13 +205,13 @@ def push_run(call: Call) -> Answer:
         offer.known_operator(state.calls, state.people, run.get("operator"), "operator",
                              unnamed_refused=state.unnamed_refused)  # fmt: skip
     if (held is None and not importing) or broken("E1.unknown-board-exempt"):
-        _registered_board(state, project, run, version)
+        _registered_board(state, project, run)
     refs = [(item["sha256"], item["size"], item["store_id"]) for item in run["files"]]
     try:
         to_write = check_refs(state, project_id, refs, call.parts, "run")
     except ApiError:
         if held is None and faults.on("3.7.G2-all-or-nothing"):
-            _store_new(call, run, version, raw_sha, pushed_at)
+            _store_new(call, run, raw_sha, pushed_at)
         raise
     store_parts(state, project_id, to_write, call.parts)  # a part sent again heals a damaged blob
     if held is not None:  # a replay; a deleted run stays deleted
@@ -220,7 +219,7 @@ def push_run(call: Call) -> Answer:
         return Answer(_push_result("already", project, held, run if broken("E1.answer") else None))
 
     referenced_again(state, project_id, refs)
-    project, stored = _store_new(call, run, version, raw_sha, pushed_at)
+    project, stored = _store_new(call, run, raw_sha, pushed_at)
     if importing:  # an imported run's board is one of the server's (§3.3)
         registration.register(state, project_id, stored.board_key)
     state.seen_bench(run["machine_id"], run.get("station_id"))
@@ -241,35 +240,23 @@ def push_run(call: Call) -> Answer:
     return Answer(result)
 
 
-def _board_key_of(run: dict, version: int) -> tuple:
-    if version >= 2:
-        return board_key(run.get("part_number"), run.get("board_revision"), run["serial"])
-    return board_key(None, None, run["serial"])
-
-
-def _registered_board(state: State, project: Project | None, run: dict, version: int) -> None:
+def _registered_board(state: State, project: Project | None, run: dict) -> None:
     """§3.3 ``boards_registered``: a run on a board that is not registered is ``409
     unknown_board``, kind ``invalid``, one of the server's own codes (§4.3; ``registration``)."""
     project_id = project.project_id if project is not None else ""
-    key = _board_key_of(run, version)
+    key = board_key(run.get("part_number"), run.get("board_revision"), run["serial"])
     registration.check(
         state, project_id, key, run["serial"], let_through=faults.on("E1.unknown-board")
     )
 
 
-def _store_new(
-    call: Call, run: dict, version: int, raw_sha: str, pushed_at: str
-) -> tuple[Project, StoredRun]:
+def _store_new(call: Call, run: dict, raw_sha: str, pushed_at: str) -> tuple[Project, StoredRun]:
     """A new run stored in its project (made when new), on its board (made when new)."""
     state, project_id, run_id = call.state, call.params["project_id"], run["run_id"]
-    broken = state.broken
     project = state.ensure_project(project_id, run.get("project_name"))
-    if version >= 2 or broken("5.5.format-1-board"):
-        board = state.ensure_board(
-            project, run["serial"], run.get("part_number"), run.get("board_revision")
-        )
-    else:
-        board = state.ensure_board(project, run["serial"], None, None)
+    board = state.ensure_board(
+        project, run["serial"], run.get("part_number"), run.get("board_revision")
+    )
     stored_obj = _stored_run(run)
     stored_obj["test"] = nfc(run["test"])  # a record of the name it ran under
     stored = StoredRun(

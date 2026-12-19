@@ -26,10 +26,15 @@ import json
 import logging
 import os
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from typing import TYPE_CHECKING, Any
 
 from . import atomic_write, project_local_state
-from .paths import sha256_file
+from .bundle_platform import platform_tag
+from .paths import plain_file, sha256_file
+
+if TYPE_CHECKING:
+    from .file_cache import FileCache
 
 logger = logging.getLogger(__name__)
 
@@ -41,17 +46,15 @@ NO_BUNDLE = (
     "This project has no bundle at <project>/bundle/ (or it carries no "
     "wheels/requirements.txt, or its requirements.txt names a wheel it does not hold). "
     "A Python environment is built from a bundle's wheels, "
-    "so there is nothing to build one from. Import one via Packages -> Bundle Library."
+    "so there is nothing to build one from. Add one with Packages › Library… › Import into "
+    "this project."
 )
 
 
 def builder_tag() -> str:
     """The current app/build interpreter's tag, recorded by the Bundle Generator."""
-    import sysconfig
-
     impl = "cp" if sys.implementation.name == "cpython" else sys.implementation.name
-    platform = sysconfig.get_platform().replace("-", "_").replace(".", "_")
-    return f"{impl}{sys.version_info[0]}{sys.version_info[1]}-{platform}"
+    return f"{impl}{sys.version_info[0]}{sys.version_info[1]}-{platform_tag()}"
 
 
 def wheels_dir(bundle_dir: Path) -> Path:
@@ -62,23 +65,62 @@ def requirements_file(bundle_dir: Path) -> Path:
     return wheels_dir(bundle_dir) / "requirements.txt"
 
 
-def _manifest(bundle_dir: Path) -> dict | None:
+def read_bundle_manifest(bundle_dir: Path, files: FileCache | None = None) -> dict | None:
     """The bundle's manifest, or ``None`` when it is absent or not an object.
 
     Read here rather than through ``bundle_registry``: the key must exist for any
     bundle pip can be pointed at, and loading a Bundle also parses ``defaults.json``,
-    which has nothing to do with what lands in site-packages.
+    which has nothing to do with what lands in site-packages. *files*: the caller's
+    reading (the key's read of it, :func:`venv_key`, is the same), else read from disk.
     """
+    if files is not None:
+        data = files.get_or_compute(_MANIFEST, bundle_dir / "bundle.json", _read_manifest)[1]
+        return data if isinstance(data, dict) else None
     try:
         data = json.loads((bundle_dir / "bundle.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
 
 
+#: What a reading's cache keeps of a ``bundle.json`` (:func:`_read_manifest`).
+_MANIFEST = "bundle manifest"
+
+
+def read_bundle_manifest_as_read(bundle_dir: Path, files: FileCache) -> tuple[tuple | None, Any]:
+    """The bundle's ``bundle.json`` through *files*: its file identity and its JSON as
+    :func:`_read_manifest` gives them (``(None, None)``: no file, or not readable)."""
+    return files.get_or_compute(_MANIFEST, bundle_dir / "bundle.json", _read_manifest)
+
+
+def _read_manifest(path: Path) -> tuple[tuple | None, Any]:
+    """A ``bundle.json``'s file identity (``os.fstat``'s inode, ctime, size and mtime, of the
+    file read) and its JSON; ``(None, None)`` when it cannot be read or is no JSON."""
+    try:
+        with path.open(encoding="utf-8") as manifest:
+            st = os.fstat(manifest.fileno())
+            return (st.st_ino, st.st_ctime_ns, st.st_size, st.st_mtime_ns), json.load(manifest)
+    except (OSError, ValueError):
+        return None, None
+
+
 def bundle_ref(bundle_dir: Path) -> tuple[str, str]:
     """``(id, version)`` as the bundle declares them — ``("", "")`` when it does not."""
-    manifest = _manifest(bundle_dir) or {}
+    return _declared_ref(read_bundle_manifest(bundle_dir) or {})
+
+
+#: Key -> the ``(id, version)`` of the manifest it was made from (:func:`venv_key`): a key is
+#: a hash of them, so they are its for good.
+_REFS: dict[str, tuple[str, str]] = {}
+
+
+def known_ref(key: str) -> tuple[str, str] | None:
+    """The ``(id, version)`` the bundle declared when *key* was made in this process (None:
+    not made here), read with it: never read again."""
+    return _REFS.get(key)
+
+
+def _declared_ref(manifest: dict) -> tuple[str, str]:
     ref = (manifest.get("id"), manifest.get("version"))
     return (ref[0] if isinstance(ref[0], str) else "", ref[1] if isinstance(ref[1], str) else "")
 
@@ -89,8 +131,57 @@ def bundle_python(bundle_dir: Path) -> str:
     Every bundle built now records it (its pins were resolved for that Python);
     only a bundle built before pinning names none.
     """
-    tag = (_manifest(bundle_dir) or {}).get("python")
+    return declared_python(read_bundle_manifest(bundle_dir) or {})
+
+
+def declared_python(manifest: dict) -> str:
+    tag = manifest.get("python")
     return tag if isinstance(tag, str) else ""
+
+
+def _wheel_names(bundle_dir: Path, files: FileCache | None = None) -> list[str]:
+    contents = _requirements(bundle_dir, files)[1]
+    return _listed_wheels(contents) if contents is not None else []
+
+
+#: What a reading's cache keeps of a ``requirements.txt`` (:func:`_read_requirements`).
+_REQUIREMENTS = "bundle requirements"
+
+
+def _requirements(bundle_dir: Path, files: FileCache | None) -> tuple[tuple | None, bytes | None]:
+    """The bundle's ``requirements.txt`` (:func:`_read_requirements`), through *files* when
+    given (a caller asking twice reads it once)."""
+    path = requirements_file(bundle_dir)
+    if files is None:
+        return _read_requirements(path)
+    return files.get_or_compute(_REQUIREMENTS, path, _read_requirements)
+
+
+def requirements_as_read(bundle_dir: Path, files: FileCache) -> tuple[tuple, bytes] | None:
+    """The bundle's ``requirements.txt`` as *files* holds it — its (size, mtime_ns) and bytes —
+    when a reader took it through *files* already (a run's environment lookup); None otherwise:
+    never read here."""
+    held = files.get((_REQUIREMENTS, requirements_file(bundle_dir)))
+    return held if held is not None and held[1] is not None else None
+
+
+def _read_requirements(path: Path) -> tuple[tuple | None, bytes | None]:
+    """A ``requirements.txt``'s size and mtime (of the file read) and its bytes; ``(None,
+    None)`` when it cannot be read."""
+    try:
+        with path.open("rb") as requirements:
+            st = os.fstat(requirements.fileno())
+            return (st.st_size, st.st_mtime_ns), requirements.read()
+    except OSError:
+        return None, None
+
+
+def _listed_wheels(contents: bytes) -> list[str]:
+    return sorted(
+        name
+        for name in map(str.strip, contents.decode("utf-8").splitlines())
+        if name.endswith(".whl")
+    )
 
 
 def wheel_files(bundle_dir: Path) -> list[Path]:
@@ -98,61 +189,80 @@ def wheel_files(bundle_dir: Path) -> list[Path]:
     it does not name (left by copying a newer project over an older one) is not the
     bundle's, and is never hashed or installed. A named wheel may be missing; callers
     that need it present check."""
-    try:
-        lines = requirements_file(bundle_dir).read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return []
-    names = (name for name in map(str.strip, lines) if name.endswith(".whl"))
-    return sorted(wheels_dir(bundle_dir) / name for name in names)
+    return sorted(wheels_dir(bundle_dir) / name for name in _wheel_names(bundle_dir))
 
 
-def missing_wheels(bundle_dir: Path) -> list[str]:
-    """The wheel files the bundle's requirements.txt names and it does not hold."""
-    return [wheel.name for wheel in wheel_files(bundle_dir) if not wheel.exists()]
+def _relative_wheel(name: str) -> bool:
+    """Only paths relative to wheels/ can keep working when a copy takes its final name."""
+    relative = PureWindowsPath(name)
+    return not relative.anchor and ".." not in relative.parts
+
+
+def missing_wheels(bundle_dir: Path, files: FileCache | None = None) -> list[str]:
+    """The wheel files the bundle's requirements.txt names and it does not hold (*files*: as
+    :func:`read_bundle_manifest`)."""
+    return [
+        name
+        for name in _wheel_names(bundle_dir, files)
+        if not _relative_wheel(name)
+        or plain_file(bundle_dir, f"wheels/{Path(name).as_posix()}") is None
+    ]
 
 
 def fingerprint(bundle_dir: Path) -> tuple | None:
-    """A stat-only signature of everything the key is computed from.
+    """A signature of the files the key is computed from, or None for an incomplete bundle."""
+    inputs = _bundle_inputs(bundle_dir)
+    return inputs[0] if inputs is not None else None
 
-    Cheap enough to take on every lookup; the hashing behind :func:`venv_key` is not.
-    ``None`` when the bundle has no manifest or no requirements — such a folder is
-    not a bundle pip can install, and gets no environment.
-    """
-    manifest = bundle_dir / "bundle.json"
-    requirements = requirements_file(bundle_dir)
-    try:
-        man_stat = manifest.stat()
-        req_stat = requirements.stat()
-    except OSError:
+
+def _bundle_inputs(
+    bundle_dir: Path, files: FileCache | None = None
+) -> tuple[tuple, dict, bytes, list[Path]] | None:
+    """Read the manifest and requirements once for both the fingerprint and the key
+    (*files*: as :func:`read_bundle_manifest`)."""
+    path = bundle_dir / "bundle.json"
+    if files is not None:
+        identity, declared = files.get_or_compute(_MANIFEST, path, _read_manifest)
+    else:
+        identity, declared = _read_manifest(path)
+    if identity is None:
         return None
-    if _manifest(bundle_dir) is None:
+    req_stat, contents = _requirements(bundle_dir, files)
+    if req_stat is None:
         return None
+    if not isinstance(declared, dict):
+        return None
+    names = _listed_wheels(contents)
+    if not all(_relative_wheel(name) for name in names):
+        return None
+    wheel_paths = [wheels_dir(bundle_dir) / name for name in names]
     wheels = []
-    for wheel in wheel_files(bundle_dir):
+    for wheel in wheel_paths:
         try:
             st = wheel.stat()
         except OSError:
             return None
         wheels.append((wheel.name, st.st_size, st.st_mtime_ns))
-    return (
-        bundle_python(bundle_dir),
-        (man_stat.st_size, man_stat.st_mtime_ns),
-        (req_stat.st_size, req_stat.st_mtime_ns),
+    signature = (
+        declared.get("python") if isinstance(declared.get("python"), str) else "",
+        identity,
+        req_stat,
         tuple(wheels),
     )
+    return signature, declared, contents, wheel_paths
 
 
-def _compute_key(bundle_dir: Path) -> str:
+def _compute_key(tag: str, manifest: dict, requirements: bytes, wheels: list[Path]) -> str:
     """Hash the interpreter, the bundle ref, every wheel's bytes and requirements.txt."""
-    bundle_id, version = bundle_ref(bundle_dir)
+    bundle_id, version = _declared_ref(manifest)
     lines = [
         "venv-key-v1",
-        f"python={bundle_python(bundle_dir)}",
+        f"python={tag}",
         f"bundle={bundle_id}@{version}",
     ]
-    for wheel in wheel_files(bundle_dir):
+    for wheel in wheels:
         lines.append(f"wheel={wheel.name}={sha256_file(wheel)}")
-    lines.append(f"requirements={sha256_file(requirements_file(bundle_dir))}")
+    lines.append(f"requirements={hashlib.sha256(requirements).hexdigest()}")
     return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
 
@@ -177,7 +287,7 @@ def _load_key_cache() -> dict[str, tuple[list, str]]:
     cache: dict[str, tuple[list, str]] = {}
     try:
         data = json.loads(_key_cache_path().read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         data = {}
     if isinstance(data, dict):
         for where, entry in data.items():
@@ -195,26 +305,34 @@ def _save_key_cache(cache: dict[str, tuple[list, str]]) -> None:
         logger.debug("Could not write the venv key cache", exc_info=True)
 
 
-def venv_key(bundle_dir: Path | str) -> str | None:
+def venv_key(
+    bundle_dir: Path | str, *, cache_as: Path | None = None, files: FileCache | None = None
+) -> str | None:
     """This bundle's environment key, or ``None`` when it is not an installable bundle.
 
     Answered from the machine-local cache whenever the stat fingerprint is unchanged,
     so opening a project costs a handful of stats rather than a sha256 of every wheel
-    on a share.
+    on a share. A staged replacement uses its final path as its cache slot. The
+    manifest's file identity distinguishes the two copies even when copytree has
+    preserved all their sizes and mtimes, and follows the staged copy's rename. *files*: as
+    :func:`read_bundle_manifest`.
     """
     bundle_dir = Path(bundle_dir)
-    fp = fingerprint(bundle_dir)
-    if fp is None:
+    inputs = _bundle_inputs(bundle_dir, files)
+    if inputs is None:
         return None
-    where = os.path.normcase(os.path.realpath(bundle_dir))
+    fp, manifest, requirements, wheels = inputs
+    where = os.path.normcase(os.path.realpath(cache_as or bundle_dir))
     cache = _load_key_cache()
     cached = cache.get(where)
     # JSON has no tuples: the cached fingerprint comes back as nested lists.
     if cached is not None and json.loads(json.dumps(fp)) == cached[0]:
-        return cached[1]
-    key = _compute_key(bundle_dir)
-    cache[where] = (json.loads(json.dumps(fp)), key)
-    _save_key_cache(cache)
+        key = cached[1]
+    else:
+        key = _compute_key(fp[0], manifest, requirements, wheels)
+        cache[where] = (json.loads(json.dumps(fp)), key)
+        _save_key_cache(cache)
+    _REFS[key] = _declared_ref(manifest)
     return key
 
 
@@ -241,22 +359,24 @@ _KEYS: dict[str, tuple[tuple, str]] = {}
 
 
 def _cheap_fingerprint(bundle_dir: Path) -> tuple:
-    """Four stats that move whenever a bundle CHANGES. Raises on an unreachable share.
+    """Three stats that move whenever what the key is made of CHANGES. Raises on an
+    unreachable share.
 
-    The bundle directory's own mtime catches a whole-bundle swap (``import_bundle_to_
-    project`` renames a staged copy into place). It does NOT catch a sync pull, which
-    replaces individual wheels *inside* ``bundle/wheels/`` and leaves ``bundle/``
-    untouched — measured: the bench then ran a whole session in the environment built
-    from the wheels the pull had just replaced. The wheels directory's mtime moves
+    The manifest's file identity catches a whole-bundle swap (``import_bundle_to_project``
+    renames a staged copy into place: another file); the bundle directory's own mtime is not
+    asked, as a file added beside the wheels (rules, ``defaults.json``) moves it and the key
+    not. Neither catches a sync pull, which replaces individual wheels *inside*
+    ``bundle/wheels/`` and leaves ``bundle/`` untouched — measured: the bench then ran a
+    whole session in the environment built from the wheels the pull had just replaced. The wheels directory's mtime moves
     whenever a file in it is created, renamed or removed (the pull writes ``.part``
     and renames), and ``requirements.txt`` moves when what to install changes.
     """
-    bundle_stat = bundle_dir.stat()
     manifest_stat = (bundle_dir / "bundle.json").stat()
     wheels_stat = wheels_dir(bundle_dir).stat()
     requirements_stat = requirements_file(bundle_dir).stat()
     return (
-        bundle_stat.st_mtime_ns,
+        manifest_stat.st_ino,
+        manifest_stat.st_ctime_ns,
         manifest_stat.st_size,
         manifest_stat.st_mtime_ns,
         wheels_stat.st_mtime_ns,
@@ -265,23 +385,34 @@ def _cheap_fingerprint(bundle_dir: Path) -> tuple:
     )
 
 
-def key_for_project(project_path: Path | str) -> str | None:
+def key_for_project(project_path: Path | str, files: FileCache | None = None) -> str | None:
     """The environment key for this project's bundle, memoized for the process.
 
     The memo is checked against a two-stat fingerprint, so a bundle imported into the
     open project is followed without anyone having to remember to invalidate — and a
     share that has gone away serves the memo rather than answering "no venv" for an
-    interpreter sitting on the local disk.
+    interpreter sitting on the local disk. *files*: as :func:`read_bundle_manifest`.
     """
     where, fp, remembered = _memo(project_path)
     if remembered is not None:
         return remembered
     if fp is None:
         return None
-    key = venv_key(project_bundle_dir(project_path))
+    bundle_dir = project_bundle_dir(project_path)
+    if files is not None and _read_identities(bundle_dir, files) != (fp[:4], fp[5:]):
+        files = None  # the bundle changed since the reading took its files: read them now
+    key = venv_key(bundle_dir, files=files)
     if key is not None:
         _KEYS[where] = (fp, key)
     return key
+
+
+def _read_identities(bundle_dir: Path, files: FileCache) -> tuple:
+    """The identities of the ``bundle.json`` and ``requirements.txt`` *files* holds
+    (:func:`_read_manifest`, :func:`_read_requirements`), as :func:`_cheap_fingerprint` stats
+    them."""
+    manifest = files.get_or_compute(_MANIFEST, bundle_dir / "bundle.json", _read_manifest)[0]
+    return manifest, _requirements(bundle_dir, files)[0]
 
 
 def asks_the_bundle(project_path: Path | str) -> bool:

@@ -17,11 +17,12 @@ import threading
 import unicodedata
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any, Protocol
 
 from . import app_settings
 from .paths import is_windows_reserved
+from .sign_in_protection import Protection
 from .test_format import is_test_id
 
 if TYPE_CHECKING:
@@ -41,6 +42,10 @@ class OpContext:
 
     cancel: threading.Event = field(default_factory=threading.Event)
     progress: Callable[[int, int], None] | None = None  # (done, total); total 0 = unknown
+    #: Told each unit of results the operation turns to (a run, a report, a board's lot and
+    #: fields…), as :func:`evidence_add_missing.describe` names it: ``(kind, board, test,
+    #: name)``, all ``""`` once it handles none; for a wait that says which (a project zip's).
+    unit: Callable[[str, str, str, str], None] | None = None
     timeout_s: float = 30.0
     #: Scratch shared by the calls of ONE logical operation. The service builds a
     #: context per request and hands the same one to every call of a walk, so work
@@ -287,10 +292,22 @@ class AccessReport:
 class AccessAnswer:
     """What *Check access* of a project's storage says, in words: the whole report, and for a
     storage that keeps a run's files apart (the database) where they go, as it read it
-    (:class:`evidence_db_place.FilesPlace`; ``None``: not read)."""
+    (:class:`evidence_db_place.FilesPlace`; ``None``: not read). ``missing``: the project's own
+    results folder, when it is not there: nothing was probed, making it empty is the user's
+    choice."""
 
     text: str
     place: Any = None
+    missing: str = ""
+
+
+class FolderMissing(ConnectionError):
+    """The whole evidence folder *root* is not there (moved, renamed, deleted) while its drive or
+    its server answers. What it holds is then not known, never "no results": the same kind as a
+    store that does not answer, so no reader takes it for an absence."""
+
+    def __init__(self, root: PurePath) -> None:
+        super().__init__(f"The results folder is not there: {root}")
 
 
 class Absent(FileNotFoundError):
@@ -315,20 +332,50 @@ class AuthRequired(PermissionError):
     """
 
 
+#: The encrypted, checked connection: what a sign-in is for unless it was saved for another.
+VERIFIED = Protection()
+
+
 class SignIn(tuple):
     """What a credentials lookup answers: ``(user, secret)`` — every backend unpacks exactly
     that — plus what an SSH server also needs from this PC, under the same server key:
     ``key_file`` (the private key to sign in with; the secret is then its passphrase) and
-    ``host_key`` (the server's key this PC confirmed). Both ``""`` for every other backend."""
+    ``host_key`` (the server's key this PC confirmed). Both ``""`` for every other backend,
+    which asks for ``saved_for`` instead: the connection the secret goes out over."""
 
     key_file: str
     host_key: str
+    saved_for: Protection
 
-    def __new__(cls, user: str, secret: str, *, key_file: str = "", host_key: str = "") -> Any:
+    def __new__(
+        cls,
+        user: str,
+        secret: str,
+        *,
+        key_file: str = "",
+        host_key: str = "",
+        saved_for: Protection = VERIFIED,
+    ) -> Any:
         made = super().__new__(cls, (user, secret))
         made.key_file = key_file
         made.host_key = host_key
+        made.saved_for = saved_for
         return made
+
+
+def signed(
+    credentials: Callable[[str], tuple[str, str]] | None, endpoint: Any
+) -> tuple[str, str, Any]:
+    """``(user, secret, the endpoint to connect to)``: what *credentials* has for *endpoint*'s
+    server (its ``credential_key``), asked by every transport that encrypts by choice before it
+    connects. A secret decides how it travels: the endpoint is then *endpoint* over the
+    connection it was saved for (``endpoint.over``), whatever the entry asks. Without one the
+    endpoint is as the entry says. A lookup that says nothing of the connection answers for the
+    verified, encrypted one."""
+    found = credentials(endpoint.credential_key) if credentials is not None else ("", "")
+    if found[1]:
+        endpoint = endpoint.over(getattr(found, "saved_for", VERIFIED))
+    return found[0], found[1], endpoint
 
 
 def host_key_state(err: BaseException) -> str:
@@ -366,7 +413,9 @@ class EvidenceError(Exception):
     :data:`DELETED` (a run a manager purged, an artifact name a manager deleted, an entry for
     a deleted run) or :data:`CHANGED` (a report draft changed since it was read); on a
     ``not_found``, :data:`NO_PAGE`: a report kept without its page (its record is there,
-    contract §5.10), on every storage."""
+    contract §5.10), on every storage; on an ``unreachable``, :data:`NO_FOLDER`: the project's
+    evidence folder is not where its entry says (:class:`FolderMissing`), or :data:`UNPROVED`:
+    it was lost, and what answers there now has no mark that names the project."""
 
     def __init__(
         self,
@@ -386,11 +435,34 @@ class EvidenceError(Exception):
         self.code = code
 
 
+class StorageFailure(EvidenceError):
+    """A failure in words a person can act on: its text is *sentence* (what happened, what to
+    do), then *technical* as ``Details: …``. *reason* is the stable key of the case. The GUI
+    shows the text as it is (``evidence_channel.describe_error``)."""
+
+    def __init__(
+        self, kind: str, reason: str, sentence: str, technical: str = "", *, code: str = ""
+    ) -> None:
+        detail = " ".join(technical.split()).rstrip(".")
+        super().__init__(kind, f"{sentence} Details: {detail}." if detail else sentence, code=code)
+        self.reason = reason
+        self.sentence = sentence
+        self.user = ""  # the login a refused sign-in tried, when the store knows it
+
+
+def contradiction(sentence: str) -> StorageFailure:
+    """The connection settings an entry asks for cannot be used, said before its server is asked.
+    ``unreachable``: what waits to be uploaded keeps waiting."""
+    return StorageFailure("unreachable", "settings", sentence)
+
+
 SWITCHED = "switched"  # see :class:`EvidenceError`
 #: The contract's refusal codes an ``invalid`` may carry (:attr:`EvidenceError.code`).
 DELETED = "deleted"
 CHANGED = "changed"
 NO_PAGE = "no_page"
+NO_FOLDER = "no_folder"
+UNPROVED = "unproved"
 
 
 def no_page(name: str) -> EvidenceError:
@@ -550,7 +622,8 @@ class EvidenceStore(Protocol):
     ) -> RunInfo: ...  # RunInfo.complete tells whether results.json was produced
     # manifest: "operator", "serial_number", "run_fields"? (the board's details,
     # run_fields.RunFields.recorded), "started"?, and "provenance"? (a RunProvenance the
-    # run took at its start: run_provenance.read_start; without one, it is read at the commit)
+    # run took at its start: run_provenance.read_start; without one, it is read at the commit),
+    # "hashed"? ({file in the run: (sha256, size)} the runner hashed already: never read again)
     # Run history (Test Details context menu):
     def delete_run(
         self,
@@ -703,6 +776,18 @@ def endpoint_params(backend: str) -> tuple[str, ...]:
     return tuple(getattr(REGISTRY.get(backend), "ENDPOINT_PARAMS", ()))
 
 
+def unknown_params(spec: dict[str, Any]) -> list[str]:
+    """The keys of *spec*'s ``params`` its backend neither declares (``PARAMS``) nor reads
+    (``READ_PARAMS``), sorted: refused wherever an entry is checked or opened, never kept and
+    ignored. ``[]`` for a backend that is not registered (refused as such)."""
+    cls = REGISTRY.get(spec.get("backend", ""))
+    params = spec.get("params")
+    if cls is None or not isinstance(params, dict):
+        return []
+    known = {p.key for p in getattr(cls, "PARAMS", ())} | set(getattr(cls, "READ_PARAMS", ()))
+    return sorted(set(params) - known)
+
+
 def endpoint_identity(spec: dict[str, Any]) -> str:
     """The identity a store built from ``spec`` would have — asked of the backend that
     composes it, never spelled elsewhere: the same string routes durable outbox
@@ -718,6 +803,12 @@ def credential_key(spec: dict[str, Any]) -> str:
     reads. ``""`` for a backend that signs in nowhere (or is not registered)."""
     key = getattr(REGISTRY.get(spec.get("backend", "")), "credential_key", None)
     return key(spec) if key is not None else ""
+
+
+def protection_of(spec: dict[str, Any]) -> Protection:
+    """How the connection ``spec`` asks for protects a sign-in, as its backend reads it; :data:`VERIFIED` for one that has no choice to make."""
+    read = getattr(REGISTRY.get(spec.get("backend", "")), "protection_of", None)
+    return read(spec) if read is not None else VERIFIED
 
 
 def is_server_backend(backend: str) -> bool:
@@ -748,6 +839,9 @@ def open_store(
         cls = REGISTRY[backend]
     except KeyError:
         raise EvidenceError("invalid", f"unknown evidence backend: {backend!r}") from None
+    unknown = unknown_params(spec)
+    if unknown:  # the keys alone: a value may be a secret written there by hand
+        raise EvidenceError("invalid", f"{', '.join(unknown)}: not a setting of {backend}")
     store = cls.from_config(
         spec, project_root=project_root, machine_id=machine_id, credentials=credentials
     )

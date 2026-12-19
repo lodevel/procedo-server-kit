@@ -112,9 +112,21 @@ def replace(tmp: Path, path: Path) -> None:
 
     A denial that outlives the whole window is a real one and propagates.
     """
+    _retried(lambda: os.replace(tmp, path))
+
+
+def rename_folder(folder: Path, path: Path) -> None:
+    """``folder.rename(path)``, retried as :func:`replace`: Windows refuses to rename a folder
+    while a file in it is open, and the scanner opens those just written. A rename, not a
+    replace: a folder is never put over another."""
+    _retried(lambda: folder.rename(path))
+
+
+def _retried(move: Callable[[], Any]) -> None:
+    """*move*, tried again while Windows denies it (:func:`replace`)."""
     for attempt in range(_REPLACE_ATTEMPTS):
         try:
-            os.replace(tmp, path)
+            move()
             return
         except PermissionError:
             if attempt == _REPLACE_ATTEMPTS - 1:
@@ -122,30 +134,34 @@ def replace(tmp: Path, path: Path) -> None:
             time.sleep(_REPLACE_BACKOFF_S * (attempt + 1))
 
 
-def write_text(path: Path, text: str, *, encoding: str = "utf-8", mode: int | None = None) -> None:
+def write_text(
+    path: Path, text: str, *, encoding: str = "utf-8", mode: int | None = None
+) -> os.stat_result:
     """Make *path* hold *text*, atomically — with permission bits *mode* when given,
-    set before the file is put in place.
+    set before the file is put in place. Returns what was written as the file says it
+    (:func:`_write_through_temp`).
 
     Newline translation is the platform default, exactly as ``Path.write_text``
     does it, so the bytes that land are the bytes that landed before. An
     ``OSError`` propagates with *path* still holding whatever it held.
     """
-    _write_through_temp(path, text, replace, encoding=encoding, mode=mode)
+    return _write_through_temp(path, text, replace, encoding=encoding, mode=mode)
 
 
-def write_bytes(path: Path, data: bytes) -> None:
-    """Make *path* hold *data*, atomically, byte for byte (its line endings as they are)."""
-    _write_through_temp(path, data, replace)
+def write_bytes(path: Path, data: bytes) -> os.stat_result:
+    """Make *path* hold *data*, atomically, byte for byte (its line endings as they are).
+    Returns what was written as the file says it (:func:`_write_through_temp`)."""
+    return _write_through_temp(path, data, replace)
 
 
-def create_bytes(path: Path, data: bytes) -> None:
+def create_bytes(path: Path, data: bytes) -> os.stat_result:
     """Make *path* hold *data* as a NEW file, all or nothing, never replacing one:
     ``FileExistsError`` when it exists. The temp is put in place with ``os.rename``,
     which refuses an existing target on Windows, so a file appearing meanwhile is
     not overwritten either (POSIX ``rename`` would replace it)."""
     if path.exists():
         raise FileExistsError(f"{path} already exists")
-    _write_through_temp(path, data, os.rename)
+    return _write_through_temp(path, data, os.rename)
 
 
 def _write_through_temp(
@@ -155,9 +171,12 @@ def _write_through_temp(
     *,
     encoding: str = "utf-8",
     mode: int | None = None,
-) -> None:
+) -> os.stat_result:
     """*payload* into a temp beside *path* (text in the platform's newlines, bytes
     verbatim), then ``publish(tmp, path)``; the temp is removed when that fails.
+    Returns the temp's status asked on its own handle once written — its time, size and
+    file id are the published file's (a rename keeps them): a caller that must later tell
+    whether another program rewrote the file has its stamp without looking at it again.
 
     The temp name carries a random fragment as well as the pid, because the
     directory it is created in may be a share: pids are unique per MACHINE, so
@@ -177,9 +196,11 @@ def _write_through_temp(
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
+            written = os.fstat(handle.fileno())
         if mode is not None:
             os.chmod(tmp, mode)
         publish(tmp, path)
+        return written
     except BaseException:
         try:
             os.unlink(tmp)
@@ -188,6 +209,11 @@ def _write_through_temp(
         raise
 
 
+def json_text(data: Any) -> str:
+    """*data* as JSON in this project's config style."""
+    return json.dumps(data, indent=2, ensure_ascii=False)
+
+
 def write_json(path: Path, data: Any) -> None:
-    """:func:`write_text` of *data* in this project's config style."""
-    write_text(path, json.dumps(data, indent=2, ensure_ascii=False))
+    """:func:`write_text` of *data* in this project's config style (:func:`json_text`)."""
+    write_text(path, json_text(data))
