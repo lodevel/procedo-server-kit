@@ -8,11 +8,9 @@ info:
     every object's JSON schema, the multipart bodies and the error envelope. It never differs
     from the contract; where the two seem to, the contract's prose says what is meant. How a
     server stores anything (a database, files, a bucket) is its own business: the twin describes
-    only what travels. The references to `data_format.md`, `web_api_spec.md` and
-    `web_api_projects.md` name the app's own design documents, which the conformance kit does
-    not ship: the contract says the same in its own sections.
+    only what travels. "contract §N" names a section of the contract.
 
-    Rules a server developer reads first (data_format.md §1):
+    Rules a server developer reads first (contract §2.1):
 
     - GET reads, POST writes; nothing else.
     - Core and optional calls: contract §0 lists the core calls every server takes and what a
@@ -38,8 +36,8 @@ info:
     - An `api` file the server cannot give is listed in its object's `missing`, never hides
       it (Run, Artifact, Project, ProjectChanges, Test, Release, LibraryItem).
     - Project paths compare as names (NFC, case folding), and each of their names is one every
-      PC creates as spelled (data_format.md §2); `bundle/`, `releases/`, the evidence and the
-      app's machine and bench state never travel as files (§4.2).
+      PC creates as spelled (contract §2); `bundle/`, `releases/`, the evidence and the
+      app's machine and bench state never travel as files (contract §5.2).
     - Writes put the bytes first, then the JSON; a reference to absent bytes is refused with
       `409 missing_files`, nothing written.
     - Each item has a version; a write names the one it replaces; a changed item alone is
@@ -50,7 +48,7 @@ info:
       absent; inside an unknown field's value everything is kept, `null` included.
     - In a request an optional field may be absent or `null` (both: not known); the schemas
       give the answer's form, where a field with no value is absent, never null, except where
-      null is itself a value (data_format.md §2).
+      null is itself a value (contract §2).
     - Names (`test`, `serial`, `part_number`, `board_revision`, an artifact's `name`) are
       stored in NFC and compared by NFC then case folding; the first spelling met is the one
       every answer gives. The board's three are never "" (absent: none) and never begin or end
@@ -61,20 +59,20 @@ info:
     - The order of checks (contract §2.13): a request breaking several rules is answered for
       the first in this order: the body's size from the headers (`411`, then `413`, before the
       token and the path), the token (`401`), the call (`405`/`501`), the request's form (`400`:
-      a path id, an undefined or repeated query parameter, the `Content-Type`, a body that does
+      a path id, an undefined query parameter, the `Content-Type`, a body that does
       not parse, a part over 1 MiB), the login's roles (`403`), then the call's own checks, what
       it names (`404`) before what it asks against what is held (`409`, `422`). P9 looks for its
       project (`403`, then its `404`) before reading its body.
-    - Every login reads; a role only adds writes (data_format.md §5.2).
+    - Every login reads; a role only adds writes (contract §3.5).
     - Every test has a hidden `test_id` (a lower-case UUID), kept in `tests/<test>/test.json`
       beside `active`; the server reads it there. A test's releases, its runs and a board's
       current-run mark are filed under its `test_id`, never its name
       (`/projects/{project_id}/releases/{test_id}`, `…/boards/{serial}/tests/{test_id}/current`);
       a rename moves none of them. A Draft, a Release, a Run and a TestPointer carry it
-      (data_format.md §4.3–§4.5, §4.13).
-    - The transport is `web_api_spec.md`: base address and prefix (§3.0), /info (§3.1), bearer
-      auth (§6), TLS, timeouts, persistent connections (§7), the error envelope (§5),
-      `X-Bench-Store: v1` and `X-Request-Id` on every answer, gzip on a plain JSON body (a
+      (contract §5.3–§5.5, §5.13).
+    - The transport is contract §3: base address and prefix (§3.1), /info (§3.3), bearer
+      auth (§3.4), TLS, timeouts, persistent connections (§3.6), the error envelope (§4.1),
+      `X-Bench-Store: v1`, `X-Request-Id` and `Date` on every answer (§3.2), gzip on a plain JSON body (a
       gzipped request body is taken; a multipart body never carries a `Content-Encoding`, as a
       whole or a part: its JSON part is plain JSON). A reverse proxy in front streams a request's body to the API as it arrives
       (the answer to an upload within 30 s of its last byte) and starts each answer within 30 s
@@ -91,15 +89,15 @@ tags:
   - name: server
     description: Discovery, storages, benches.
   - name: projects
-    description: A project and its files (web_api_projects.md).
+    description: A project and its files (contract §6.3).
   - name: tests
     description: Tests, drafts and releases.
   - name: evidence
-    description: Runs, boards, pointers, annotations, artifacts (data_format.md §5.2, §6).
+    description: Runs, boards, pointers, annotations, artifacts (contract §6.1, §6.4).
   - name: manager
-    description: Soft delete, restore, purge. Only a login with the manager role (an importer may replay a delete, data_format.md §6.10).
+    description: Soft delete, restore, purge. Only a login with the manager role (an importer may replay a delete, contract §6.7).
   - name: library
-    description: Bundles, configurations, report and export templates (data_format.md §4.16, §5.3).
+    description: Bundles, configurations, report and export templates (contract §5.16, §6.5).
 
 paths:
 
@@ -107,7 +105,7 @@ paths:
     get:
       tags: [server]
       operationId: getInfo
-      summary: Discovery (web_api_spec.md §3.1)
+      summary: Discovery (contract §3.3)
       description: |
         Also tells the app this login's roles (`bench`, `publisher`, `importer`, `manager`,
         `reader`) and the optional calls this server offers (`calls`, contract §6.1): an optional
@@ -143,7 +141,7 @@ paths:
       description: |
         A project's configuration may keep files in a storage the server never uses. The app
         writes there itself and declares it so the server's information is complete
-        (data_format.md §3.1). The same `identity` (compared exactly, as the app composes it)
+        (contract §5.15). The same `identity` (compared exactly, as the app composes it)
         declared again answers `already` with the Storage as first declared, its `params`
         unchanged. `reachable` says whether the server reads it; the server never cleans it.
         A `params` value that is not a string, or a key named for a secret (`password`,
@@ -172,7 +170,7 @@ paths:
       description: |
         By project: a blob is a project's, and is listed once nothing in its project
         references it. The app sets each aside, reports it (S4) and deletes it or puts it back
-        as S4 answers (data_format.md §6.7). Only for a declared storage: an unknown
+        as S4 answers (contract §6.4). Only for a declared storage: an unknown
         `store_id` is `404 not_found`, one of the server's own `400 bad_request`.
       responses:
         "200":
@@ -195,7 +193,7 @@ paths:
         them. The server drops from its list those still referenced by nothing (`delete`: the
         app deletes its set-aside copy) and names those a push referenced since S3 listed them
         (`keep`: the app renames its copy back, or deletes it when `<sha256>` is there again).
-        So a delete never loses a blob a push referenced meanwhile (data_format.md §6.7).
+        So a delete never loses a blob a push referenced meanwhile (contract §6.4).
         Errors as S3.
       requestBody:
         required: true
@@ -217,7 +215,7 @@ paths:
       - name: owner
         in: path
         required: true
-        description: The `project_id` the file belongs to, or `library` for a library archive, as in a storage's layout (data_format.md §3.2). A blob is its owner's.
+        description: The `project_id` the file belongs to, or `library` for a library archive, as in a storage's layout (contract §7.2). A blob is its owner's.
         schema:
           oneOf:
             - {$ref: "#/components/schemas/ProjectId"}
@@ -230,7 +228,7 @@ paths:
     get:
       tags: [server]
       operationId: downloadBlob
-      summary: B2 - one large file of an api storage, alone (data_format.md §3.4b)
+      summary: B2 - one file of an api storage, alone, any size (contract §6.6)
       description: |
         The bytes the owner holds, any file (one of at most 1 MiB too, for a client that holds
         no part of it); another project's are out of reach (`404 not_found`). One
@@ -344,7 +342,7 @@ paths:
       summary: P1 - every project whose files this server keeps, without files, bundle and releases
       description: |
         Ordered by name (case folded). A project the server knows only by its evidence is not
-        listed: its files live elsewhere (data_format.md §5.1).
+        listed: its files live elsewhere (contract §6.3).
       responses:
         "200":
           description: The projects.
@@ -369,9 +367,9 @@ paths:
         `409 exists` when a project with that `project_id`, or that name (case folded), is
         held already, except the same name, files and bundle again: a replay, answered with the
         Project. A project known only by its evidence takes its files here, its evidence kept.
-        A path that never travels (data_format.md §4.2), or one a PC cannot hold, is `400
+        A path that never travels (contract §5.2), or one a PC cannot hold, is `400
         bad_request`; so is a test folder whose `test.json` holds no lower-case UUID as
-        `test_id`, or two tests holding one `test_id` (data_format.md §4.3). `drafts` as P9's.
+        `test_id`, or two tests holding one `test_id` (contract §5.3). `drafts` as P9's.
       requestBody:
         required: true
         content:
@@ -472,7 +470,7 @@ paths:
         whatever its `replaces` says: a write of the version held, a delete of a file that is
         gone, a move already made. Writing nothing, it moves no token: a request sent again
         whose every change is satisfied answers the token held before it, and P3 from that
-        token brings nothing. A path that never travels (data_format.md §4.2) is `refused`
+        token brings nothing. A path that never travels (contract §5.2) is `refused`
         (kind `invalid`). A move names every file it moves (`replaces_folder`); when the folder
         does not hold exactly those, or the destination holds a file, it is `changed`, nothing
         moved, with no `current` (a folder is no File: the next P3 brings what changed). A move
@@ -480,7 +478,7 @@ paths:
         reference elsewhere) or make it a file that never travels, is `refused` (kind
         `invalid`).
 
-        A test's id (data_format.md §4.3): the changes are checked in the order sent, each
+        A test's id (contract §5.3): the changes are checked in the order sent, each
         against the project as it is at that point; one after which a test folder holding a file
         would hold no `test.json` whose `test_id` is a lower-case UUID, or two tests would hold
         one `test_id`, is `refused` (kind `invalid`), nothing written for it. The app sends a
@@ -500,7 +498,7 @@ paths:
 
         A test renamed by moving its folder (`tests/<old>/` → `tests/<new>/`) takes its draft
         and its `test.json` with it, so its `test_id` stays; its releases, runs and current-run
-        marks are filed under that id and stay where they are (data_format.md §6.9). A rename
+        marks are filed under that id and stay where they are (contract §6.3). A rename
         moves no evidence. Any name no test holds now may be taken. A test deleted here leaves
         its releases, runs and marks under its `test_id`. A project the server knows only by
         its evidence: `404 not_found`, before the body is read (as P2-P8 and P10).
@@ -670,7 +668,7 @@ paths:
         details.changed the paths); `409 same_as_release` when `content` is that of a release
         under the same test_id. The number is one more than the highest under that test_id (1
         for a test never released, whatever its name); the release's `test` is the test's name
-        now. With `"import": true` (importer role, data_format.md §6.10) the release is filed
+        now. With `"import": true` (importer role, contract §6.7) the release is filed
         under the path's test_id whether or not a test holds it now, keeps the `version`,
         `released_at` and `test` sent, and may carry its own `documents` in place of `files`,
         their binary bytes as parts of a multipart request; the same release again answers it,
@@ -769,7 +767,7 @@ paths:
       operationId: pushRun
       summary: E1 - push one run (bench)
       description: |
-        The files are put in their storage first (data_format.md §3.5); for an `api` storage
+        The files are put in their storage first (contract §6.2); for an `api` storage
         they are parts of this request. One step, all or nothing: check every file's bytes are
         there, in this project (else `409 missing_files`; a blob held but damaged counts as
         missing), create the project and the board when new, store the run (a replay with the same JSON,
@@ -779,7 +777,7 @@ paths:
         id's mark on the board. On a server offering U1, an `operator` none of its users is `409
         unknown_operator`, nothing written (not for an import, nor a replay); on a server whose
         /info says `boards_registered: true`, a run on a board E4 does not list is `409
-        unknown_board`, likewise. With `"import": true` (importer role, data_format.md §6.10) the run keeps
+        unknown_board`, likewise. With `"import": true` (importer role, contract §6.7) the run keeps
         the `pushed_at` sent and, on a server offering E6, moves no pointer (on one not offering
         E6 it moves the pointer by the pointer rule, a tie going to the greater run_id: contract
         rule import.E1-rule-without-E6); everything else is checked as for a bench, but never
@@ -816,14 +814,14 @@ paths:
         Every text filter compares by case folding (NFC then casefold), except `field`, compared
         exactly as the project's configuration spells it. A parameter not listed here is `400
         unsupported_filter`. Rows newest first by `run_id`, descending (its start: an incomplete
-        run sits where its start puts it), then by `project_id`, ascending (data_format.md §6.2).
+        run sits where its start puts it), then by `project_id`, ascending (contract §6.4).
       parameters:
         - {name: project_id, in: query, schema: {type: string, format: uuid}}
         - {name: serial, in: query, schema: {type: string}}
         - name: test_id
           in: query
           description: |
-            That test's runs (data_format.md §4.5), whatever names it had; the app finds a
+            That test's runs (contract §5.5), whatever names it had; the app finds a
             test's runs with it. Not a lower-case UUID: `400 bad_request`, before the project's
             existence is looked at (not `unsupported_filter`, which is for a filter not listed).
           schema: {$ref: "#/components/schemas/TestId"}
@@ -949,7 +947,7 @@ paths:
         `replaces`); `changed` when someone saved that key meanwhile (the entry is kept, not
         current; the current one is answered); `already` for an entry_id the run holds (a
         replay), whatever else the entry sent. A run a manager deleted takes no entry: `409
-        deleted`. With `"import": true` (importer role, data_format.md §6.10) each entry keeps
+        deleted`. With `"import": true` (importer role, contract §6.7) each entry keeps
         its `received_at`, or stays without one.
       requestBody:
         required: true
@@ -1013,7 +1011,7 @@ paths:
       summary: E11 - restore (manager); a run current when deleted is current again by the pointer rule
       description: |
         Puts the run back as it was. A run that was current when deleted (`deleted_was_current`)
-        becomes current again by the pointer rule (data_format.md §4.13): when the test has no
+        becomes current again by the pointer rule (contract §5.13): when the test has no
         pointer on that board, or the pointer's `ended` is earlier than the run's. Otherwise it
         stays in the history and E6 can still set it. The folder storages do the same.
         Restoring a run that is not deleted is a replay: `200`, unchanged, no `pointer`.
@@ -1178,7 +1176,7 @@ paths:
       tags: [evidence]
       operationId: readBoard
       summary: E5 with `have` (and include) in the body
-      description: The board stays in the query, as in the GET; only `have` and `include` go in the body (data_format.md §3.4).
+      description: The board stays in the query, as in the GET; only `have` and `include` go in the body (contract §6.2).
       requestBody:
         required: true
         content:
@@ -1212,7 +1210,7 @@ paths:
       operationId: setCurrent
       summary: E6 - set (promote) or clear (demote) the current run
       description: |
-        The mark is the board's for that test_id (data_format.md §4.13). The run must be this
+        The mark is the board's for that test_id (contract §5.13). The run must be this
         project's, on that board, of that test_id and not deleted (else `404 not_found`), and
         complete (else `400 bad_request`). A request the pointer already satisfies (it names
         that run, or names none and the request clears) is a replay: `saved`, nothing written,
@@ -1220,7 +1218,7 @@ paths:
         `replaces` on a set is `changed` with `{test_id, run_id: null}`, and a clear is already
         satisfied: `saved` with `{test_id, run_id: null}`, nothing written, whatever `replaces`
         says. With
-        `"import": true` (importer role, data_format.md §6.10) the pointer is set exactly as
+        `"import": true` (importer role, contract §6.7) the pointer is set exactly as
         sent (`run_id`, `ended`, `machine_id`, `updated_at`), `replaces` not checked (a server
         not offering E6 has no such call: imported runs move its pointers by the pointer rule,
         contract rule import.E1-rule-without-E6). A path
@@ -1251,7 +1249,7 @@ paths:
       operationId: saveBoardEntries
       summary: E15 - add lot or field entries to a board (bench); nothing is ever replaced
       description: |
-        Works as E7 (data_format.md §6.8). Each entry is added to the board's history; its slot
+        Works as E7 (contract §6.4). Each entry is added to the board's history; its slot
         is its kind and, for a field, its name compared exactly. `saved` when its `replaces`
         was the current entry for its kind and name, or there was none; `changed` when someone
         saved that kind and name meanwhile (the entry is kept, not current; the current one is
@@ -1259,7 +1257,7 @@ paths:
         The board is created when it is new, so a lot can be entered before its first run. On a
         server whose /info says `boards_registered: true` (contract §3.3), a bench's entry on a
         board that is not registered is `409 unknown_board`, kind `invalid`, nothing written. With
-        `"import": true` (importer role, data_format.md §6.10) each entry keeps its `received_at`,
+        `"import": true` (importer role, contract §6.7) each entry keeps its `received_at`,
         and is taken on any board, whose new board becomes registered.
       requestBody:
         required: true
@@ -1365,7 +1363,7 @@ paths:
         or draft (not a replay) on a board that is not registered is `409 unknown_board`, kind
         `invalid`, nothing written, and an import is taken on any board, whose new board becomes
         registered. An export has `serial: ""`; a report or draft has a serial (else `400 bad_request`).
-        With `"import": true` (importer role, data_format.md §6.10) a report or export keeps the
+        With `"import": true` (importer role, contract §6.7) a report or export keeps the
         `generation` sent; one the name holds with another file or info is `409 changed`,
         `details.current` the Artifact holding it.
       requestBody:
@@ -1487,7 +1485,7 @@ paths:
       description: |
         What was deleted strictly longer ago than the retention period (`/info`'s
         `limits.retention_days`, by the server's own clock), and with `items` those deleted
-        items now as well (data_format.md §6.7). An item the server no longer holds is skipped
+        items now as well (contract §6.4). An item the server no longer holds is skipped
         (a retried request); an item that is not deleted refuses the whole request (`400
         bad_request`), nothing purged. The answer counts what went, one per run and one per
         artifact name (all its generations), and lists it, what expired included (`purged`). A
@@ -1642,24 +1640,24 @@ components:
       type: http
       scheme: bearer
       description: |
-        `Authorization: Bearer <token>` on every call (web_api_spec.md §6). A login is
+        `Authorization: Bearer <token>` on every call (contract §3.4). A login is
         independent of the bench (per person, per bench or one per lab: the company's choice);
         its roles (`bench`, `publisher`, `importer`, `manager`, `reader`, several allowed) say
-        what it may do (data_format.md §5.2). Every login reads. `importer` is the right to
+        what it may do (contract §3.5). Every login reads. `importer` is the right to
         move data in, held beside a login's other roles: with `"import": true` in the body it may
         call E1, E6, E7, E10, E15, P10 and the deletes of E11 and E12, keeping the server-set
-        fields sent (§6.10); without it, a write needs the role the call names. Only a server
+        fields sent (contract §6.7); without it, a write needs the role the call names. Only a server
         listing `import` in `/info`'s `calls` grants it (contract §6.1); on any other, an
         `"import": true` is `501 unsupported`. The bench a run
         came from is in the data, never deduced from the login.
 
         No token at all: `401` with `WWW-Authenticate: Bearer`. A malformed, expired or revoked
         token: `401` with `WWW-Authenticate: Bearer error="invalid_token"`. On `/info` both
-        401s carry the public `details` (web_api_spec.md §3.1, §6).
+        401s carry the public `details` (contract §3.3, §3.4).
 
   headers:
     XBenchStore:
-      description: Always `v1`, on every answer including errors (web_api_spec.md §3.0).
+      description: Always `v1`, on every answer including errors (contract §3.2).
       required: true
       schema: {type: string, const: v1}
     XRequestId:
@@ -1684,7 +1682,7 @@ components:
       in: path
       required: true
       description: |
-        A test's hidden id, as its `tests/<test>/test.json` holds it (data_format.md §4.3). One
+        A test's hidden id, as its `tests/<test>/test.json` holds it (contract §5.3). One
         that is not a lower-case UUID (a test's name, say) is `400 bad_request`, before the
         project's existence is looked at.
       schema: {$ref: "#/components/schemas/TestId"}
@@ -1702,7 +1700,7 @@ components:
         The board's part number; empty means none. Required wherever a call names one board
         (E5, E6, E9, E15), so a call that forgot it is refused (`400 bad_request`) instead of
         reaching the "no part number" board. A query parameter carries `/` or `#` safely; a
-        path segment does not (data_format.md §5.2, Addressing a board).
+        path segment does not (contract §6.4, Addressing one board).
       schema: {type: string}
     BoardRevision:
       name: board_revision
@@ -1736,7 +1734,7 @@ components:
 
   responses:
     Error:
-      description: Any refusal, in the envelope of web_api_spec.md §5.
+      description: Any refusal, in the envelope of contract §4.1.
       headers:
         X-Bench-Store: {$ref: "#/components/headers/XBenchStore"}
         X-Request-Id: {$ref: "#/components/headers/XRequestId"}
@@ -1813,7 +1811,7 @@ components:
       description: |
         A test's hidden id, lower case, made by the app when the test is created; Duplicate
         makes a new one, a rename keeps it. Kept in `tests/<test>/test.json` as `test_id`;
-        unique within its project (data_format.md §2, §4.3).
+        unique within its project (contract §2, §5.3).
       examples: ["3f9c2a1e-7b4d-4e8a-9c61-2d5b8e0f4a17"]
     RunId:
       type: string
@@ -1848,7 +1846,7 @@ components:
     File:
       type: object
       description: |
-        One project file (data_format.md §4.1): `text` for a text document under tests/,
+        One project file (contract §5.1): `text` for a text document under tests/,
         functions/, config/ or scenarios/; otherwise `store_id`, the bytes being at
         `<root>/<project_id>/<sha[0:2]>/<sha256>` in that storage, or the part named `version`
         of the same body for an `api` storage.
@@ -1878,7 +1876,7 @@ components:
         Files of an `api` storage the server cannot give, by name (a project path, a release
         document's name, `bundle/` for the bundle's archive, `archive` for a library item's):
         `not_found` or `damaged`. Absent when none is missing. A missing file never hides what
-        refers to it (data_format.md rule 11).
+        refers to it (contract §2.1 rule 11).
       additionalProperties: {type: string, enum: [not_found, damaged]}
     BlobSaved:
       type: object
@@ -1890,7 +1888,7 @@ components:
         size: {type: integer, minimum: 0}
     Storage:
       type: object
-      description: Where file bytes are (data_format.md §3.1, §4.15). params never hold a secret.
+      description: Where file bytes are (contract §5.15, §5.15). params never hold a secret.
       required: [format_version, store_id, backend, params, identity, active, declared, reachable]
       properties:
         format_version:
@@ -1956,16 +1954,16 @@ components:
     Project:
       type: object
       description: |
-        data_format.md §4.2. In the list (P1), without files, bundle and releases. Its files
+        contract §5.2. In the list (P1), without files, bundle and releases. Its files
         never include `bundle/` (the Bundle), `releases/` (the Releases), the evidence or the
-        app's machine and bench state (§4.2).
+        app's machine and bench state (contract §5.2).
       required: [format_version, project_id]
       properties:
         format_version:
           allOf: [{$ref: "#/components/schemas/FormatVersion"}]
           const: 1
         project_id: {$ref: "#/components/schemas/ProjectId"}
-        name: {type: string, description: "The project's folder name: one name every PC creates (data_format.md §4.2)."}
+        name: {type: string, description: "The project's folder name: one name every PC creates (contract §5.2)."}
         path: {type: string, readOnly: true, description: "Its `name` as first stored, in NFC (P1 only)."}
         token: {type: string, readOnly: true, description: "The change token, opaque: non-empty on a server offering P3, the empty string on one that does not (the app then reads the whole project at each sync and never sends `since`)."}
         updated:
@@ -1990,16 +1988,23 @@ components:
       description: |
         P11's body. Every test folder among `files` holds a `test.json` whose `test_id` is a
         lower-case UUID, no two the same; else `400 bad_request`, nothing written
-        (data_format.md §4.3).
-      allOf:
-        - $ref: "#/components/schemas/Project"
-        - type: object
-          required: [name, files]
-          properties:
-            drafts:
-              type: array
-              description: As P9's.
-              items: {$ref: "#/components/schemas/DraftWrite"}
+        (contract §5.3).
+      type: object
+      required: [format_version, name, files]
+      properties:
+        format_version:
+          allOf: [{$ref: "#/components/schemas/FormatVersion"}]
+          const: 1
+        project_id:
+          allOf: [{$ref: "#/components/schemas/ProjectId"}]
+          description: Optional (the app leaves it out). The project's id is the one `files["config/config.json"]` holds; when sent, it equals that one, else `400 bad_request`.
+        name: {type: string, description: "The project's folder name (contract §5.2)."}
+        files: {$ref: "#/components/schemas/FileMap"}
+        bundle: {$ref: "#/components/schemas/Bundle"}
+        drafts:
+          type: array
+          description: As P9's.
+          items: {$ref: "#/components/schemas/DraftWrite"}
     ProjectCreateMultipart:
       $ref: "#/components/schemas/MultipartBody"
       description: "`json` is a ProjectCreate; one part per api-stored file."
@@ -2062,7 +2067,7 @@ components:
     Test:
       type: object
       description: |
-        data_format.md §4.3. Without files in the list (P4). Every test folder holds a
+        contract §5.3. Without files in the list (P4). Every test folder holds a
         `test.json`, a JSON object whose `test_id` is a lower-case UUID unique within the
         project; the server reads `test_id` and `format` there.
       required: [format_version, test, test_id, format]
@@ -2118,7 +2123,7 @@ components:
     Release:
       type: object
       description: |
-        data_format.md §4.4. Made by Release, numbered by the server, never changed. Filed under
+        contract §5.4. Made by Release, numbered by the server, never changed. Filed under
         its test's `test_id`: a rename keeps it, a deleted test's stays, a new test starts at 1.
       required: [format_version, test_id, test, format, fingerprint, content]
       properties:
@@ -2184,16 +2189,16 @@ components:
           description: Only with import, importer role, the name it was released under.
         import:
           type: boolean
-          description: true for a release moved in from another storage (data_format.md §6.10). Only on a server listing `import` in `/info`'s `calls` (contract §6.1); elsewhere `501 unsupported`, nothing written.
+          description: true for a release moved in from another storage (contract §6.7). Only on a server listing `import` in `/info`'s `calls` (contract §6.1); elsewhere `501 unsupported`, nothing written.
         version:
           type: integer
           minimum: 1
-          description: Only with import, importer role (data_format.md §6.10).
+          description: Only with import, importer role (contract §6.7).
         released_at:
           allOf: [{$ref: "#/components/schemas/Time"}]
-          description: Only with import, importer role (data_format.md §6.10).
+          description: Only with import, importer role (contract §6.7).
     Change:
-      description: One change of P9 (web_api_projects.md).
+      description: One change of P9 (contract §6.3).
       oneOf:
         - title: write text
           type: object
@@ -2272,7 +2277,7 @@ components:
               current:
                 allOf: [{$ref: "#/components/schemas/File"}]
                 description: For `changed` on a file or the bundle, what the server holds now (absent when it holds none). Never on a move.
-              kind: {type: string, description: "For `refused`: web_api_spec.md §5's kind."}
+              kind: {type: string, description: "For `refused`: contract §4.1's kind."}
               message: {type: string, description: "For `refused`: one sentence for the user."}
 
     # ---- Runs ----------------------------------------------------------------------------
@@ -2280,7 +2285,7 @@ components:
     RunSummary:
       type: object
       description: |
-        data_format.md §4.5, as lists answer it: the Run without phases, files, missing,
+        contract §5.5, as lists answer it: the Run without phases, files, missing,
         bench_values and extra.
       required: [format_version, run_id, serial, test, test_id, complete, machine_id, draft]
       properties:
@@ -2297,7 +2302,7 @@ components:
         run_id: {$ref: "#/components/schemas/RunId"}
         serial:
           type: string
-          description: "The board's serial number. A run made with *No serial* picked in Bench carries `_unsorted`: a board like any other for a server (data_format.md §2)."
+          description: "The board's serial number. A run made with *No serial* picked in Bench carries `_unsorted`: a board like any other for a server (contract §2)."
         part_number: {type: string, description: "The board's part number; absent: none."}
         board_revision:
           type: string
@@ -2329,7 +2334,7 @@ components:
         app_version: {type: string}
         pushed_at:
           allOf: [{$ref: "#/components/schemas/Time"}]
-          description: Set by the server. In a request, only with import, importer role (data_format.md §6.10).
+          description: Set by the server. In a request, only with import, importer role (contract §6.7).
         current: {type: boolean, readOnly: true}
         annotation:
           allOf: [{$ref: "#/components/schemas/Annotation"}]
@@ -2369,7 +2374,7 @@ components:
       then:
         required: [ended]
     Run:
-      description: One run, complete (data_format.md §4.5). Written once.
+      description: One run, complete (contract §5.5). Written once.
       allOf:
         - $ref: "#/components/schemas/RunSummary"
         - type: object
@@ -2403,7 +2408,7 @@ components:
           properties:
             import:
               type: boolean
-              description: true for a run moved in from another storage, sent with `pushed_at` (data_format.md §6.10). Only on a server listing `import` in `/info`'s `calls` (contract §6.1); elsewhere `501 unsupported`, nothing written.
+              description: true for a run moved in from another storage, sent with `pushed_at` (contract §6.7). Only on a server listing `import` in `/info`'s `calls` (contract §6.1); elsewhere `501 unsupported`, nothing written.
     RunMultipart:
       $ref: "#/components/schemas/MultipartBody"
       description: "`json` is a Run (a RunPush, in a request); one part per api-stored file (less `have`, in an answer)."
@@ -2422,7 +2427,7 @@ components:
           items: {$ref: "#/components/schemas/Measurement"}
     Measurement:
       type: object
-      description: data_format.md §4.7. A reading has no criterion; a check judges readings.
+      description: contract §5.7. A reading has no criterion; a check judges readings.
       required: [name, ord]
       properties:
         name: {type: string}
@@ -2470,7 +2475,7 @@ components:
         - {kind: logic, op: or, parts: [{kind: lt, ref: 1, limit_value: 1, limit_unit: null}, {kind: gt, ref: 1, limit_value: 2, limit_unit: null}]}
     RunFile:
       type: object
-      description: One file of a run, a reference to its storage (data_format.md §4.8).
+      description: One file of a run, a reference to its storage (contract §5.8).
       required: [name, role, size, sha256, store_id]
       properties:
         name: {type: string, description: "Its `/` path in the run."}
@@ -2510,7 +2515,7 @@ components:
 
     Annotation:
       type: object
-      description: data_format.md §4.9. Entries are added, never replaced; data is computed from them.
+      description: contract §5.9. Entries are added, never replaced; data is computed from them.
       required: [format_version, run_id, entries]
       properties:
         format_version:
@@ -2549,7 +2554,7 @@ components:
           description: The bench's clock; shown, never compared.
         received_at:
           allOf: [{$ref: "#/components/schemas/Time"}]
-          description: Set by the server. In a request, only with import, importer role (data_format.md §6.10); absent for an imported entry whose source recorded none.
+          description: Set by the server. In a request, only with import, importer role (contract §6.7); absent for an imported entry whose source recorded none.
         current:
           type: boolean
           readOnly: true
@@ -2565,7 +2570,7 @@ components:
           items: {$ref: "#/components/schemas/AnnotationEntry"}
         import:
           type: boolean
-          description: true for entries moved in from another storage, sent with their `received_at` (data_format.md §6.10). Only on a server listing `import` in `/info`'s `calls` (contract §6.1); elsewhere `501 unsupported`, nothing written.
+          description: true for entries moved in from another storage, sent with their `received_at` (contract §6.7). Only on a server listing `import` in `/info`'s `calls` (contract §6.1); elsewhere `501 unsupported`, nothing written.
     AnnotationResult:
       type: object
       required: [results]
@@ -2582,9 +2587,9 @@ components:
     Artifact:
       type: object
       description: |
-        data_format.md §4.10. Identified by kind, the board (serial, part_number,
+        contract §5.10. Identified by kind, the board (serial, part_number,
         board_revision) and name. In the list, without info and content. It has
-        no mimetype: a part's Content-Type follows its name's extension (data_format.md §3.3).
+        no mimetype: a part's Content-Type follows its name's extension (contract §6.2).
       required: [format_version, kind, serial, name, sha256, machine_id, updated_at]
       properties:
         format_version:
@@ -2613,8 +2618,8 @@ components:
             Its record (a report's JSON, an export's metadata), verbatim: a JSON value, stored
             and answered with its keys in the order sent, at every level. A reader rebuilds the
             record's file with the app's own writer from it, so the server keeps the key order
-            (a store that reorders keys, for example PostgreSQL's jsonb, does not; data_format.md
-            §4.10). A report's is required (ArtifactPush): the report is its record, its page
+            (a store that reorders keys, for example PostgreSQL's jsonb, does not; contract
+            §5.10). A report's is required (ArtifactPush): the report is its record, its page
             drawn from it (contract §5.10).
         content:
           type: object
@@ -2652,7 +2657,7 @@ components:
           minimum: 1
           description: |
             A report or export sent again under its name with other bytes is kept as the next
-            generation. Set by the server. In a request, only with import, importer role (data_format.md §6.10).
+            generation. Set by the server. In a request, only with import, importer role (contract §6.7).
         replaces:
           type: [string, "null"]
           description: A draft only, the `sha256` of the draft this bench last read (null, none); else `changed`.
@@ -2672,7 +2677,7 @@ components:
           properties:
             import:
               type: boolean
-              description: true for a report or export moved in from another storage, sent with its `generation` (data_format.md §6.10). Only on a server listing `import` in `/info`'s `calls` (contract §6.1); elsewhere `501 unsupported`, nothing written.
+              description: true for a report or export moved in from another storage, sent with its `generation` (contract §6.7). Only on a server listing `import` in `/info`'s `calls` (contract §6.1); elsewhere `501 unsupported`, nothing written.
       if:
         properties: {kind: {const: report}}
       then:
@@ -2698,7 +2703,7 @@ components:
     Board:
       type: object
       description: |
-        data_format.md §4.11. A board of a project: its part number, its revision and its
+        contract §5.11. A board of a project: its part number, its revision and its
         serial together (two boards may share a serial); a new revision is a new board. The
         board with neither a part number nor a revision is the "no part number" group: the
         runs of a project that made both optional. lot
@@ -2737,7 +2742,7 @@ components:
           description: Its latest run's `ended`.
     BoardEntry:
       type: object
-      description: data_format.md §4.11. One value of a board's lot or of one of the project's fields; added, never replaced.
+      description: contract §5.11. One value of a board's lot or of one of the project's fields; added, never replaced.
       required: [entry_id, kind, value, replaces, by, machine_id, saved_at]
       properties:
         entry_id: {type: string, description: "A UUID made by the app when the person saves, so a replay from the outbox is the same entry."}
@@ -2758,7 +2763,7 @@ components:
           description: The bench's clock; shown, never compared.
         received_at:
           allOf: [{$ref: "#/components/schemas/Time"}]
-          description: Set by the server. In a request, only with import, importer role (data_format.md §6.10); absent for an imported entry whose source recorded none.
+          description: Set by the server. In a request, only with import, importer role (contract §6.7); absent for an imported entry whose source recorded none.
         current:
           type: boolean
           readOnly: true
@@ -2776,7 +2781,7 @@ components:
           items: {$ref: "#/components/schemas/BoardEntry"}
         import:
           type: boolean
-          description: true for entries moved in from another storage, sent with their `received_at` (data_format.md §6.10). Only on a server listing `import` in `/info`'s `calls` (contract §6.1); elsewhere `501 unsupported`, nothing written.
+          description: true for entries moved in from another storage, sent with their `received_at` (contract §6.7). Only on a server listing `import` in `/info`'s `calls` (contract §6.1); elsewhere `501 unsupported`, nothing written.
     BoardEntryResult:
       type: object
       required: [results]
@@ -2795,7 +2800,7 @@ components:
       description: |
         The current run of a test on a board: one mark per board and test_id, never per name, so
         an old and a new test of one name each keep theirs. run_id null, demoted, ended kept.
-        The pointer rule (data_format.md §4.13): a complete run pushed becomes current when its
+        The pointer rule (contract §5.13): a complete run pushed becomes current when its
         test_id has no pointer on the board or its ended is strictly later than the pointer's;
         Set as current gives the pointer the chosen run's ended; deleting the current run hands
         it to the newest remaining complete run of the same test_id, else leaves no pointer.
@@ -2812,7 +2817,7 @@ components:
     BoardResults:
       type: object
       description: |
-        data_format.md §4.12. A board's results: what Bench's test list and the report need,
+        contract §5.12. A board's results: what Bench's test list and the report need,
         in one answer (E5). A board the server does not know is answered with no tests and
         no entries.
       required: [format_version, board, tests]
@@ -2847,13 +2852,13 @@ components:
       description: "`json` is a BoardResults; the parts of its current runs' api-stored files."
     PointerRequest:
       type: object
-      required: [run_id, replaces, machine_id]
+      required: [run_id, machine_id]
       properties:
         run_id:
           oneOf: [{$ref: "#/components/schemas/RunId"}, {type: "null"}]
           description: null clears (demotes), keeping ended. The run must be complete and not deleted.
         replaces:
-          description: The pointer as last read; null when there was none.
+          description: The pointer as last read; null when there was none. Required, except with `import` (contract §6.7), where it may be left out.
           oneOf:
             - type: "null"
             - type: object
@@ -2861,11 +2866,13 @@ components:
               properties:
                 run_id:
                   oneOf: [{$ref: "#/components/schemas/RunId"}, {type: "null"}]
-                ended: {$ref: "#/components/schemas/Time"}
+                ended:
+                  oneOf: [{$ref: "#/components/schemas/Time"}, {type: "null"}]
+                  description: null when the pointer read had no end time.
         machine_id: {$ref: "#/components/schemas/MachineId"}
         import:
           type: boolean
-          description: true to set the pointer exactly as sent, replaces not checked (importer role, data_format.md §6.10). Only on a server listing `import` in `/info`'s `calls` (contract §6.1); elsewhere `501 unsupported`, nothing written.
+          description: true to set the pointer exactly as sent, replaces not checked (importer role, contract §6.7). Only on a server listing `import` in `/info`'s `calls` (contract §6.1); elsewhere `501 unsupported`, nothing written.
         ended:
           allOf: [{$ref: "#/components/schemas/Time"}]
           description: Only with import, the pointer's ended as the source had it (a demoted pointer's included).
@@ -2969,19 +2976,19 @@ components:
             `""`: `400 bad_request`.
         import:
           type: boolean
-          description: true for a delete moved in from another storage (data_format.md §6.10). Only on a server listing `import` in `/info`'s `calls` (contract §6.1); elsewhere `501 unsupported`, nothing written.
+          description: true for a delete moved in from another storage (contract §6.7). Only on a server listing `import` in `/info`'s `calls` (contract §6.1); elsewhere `501 unsupported`, nothing written.
         deleted_at:
           allOf: [{$ref: "#/components/schemas/Time"}]
-          description: Only with import, importer role (data_format.md §6.10).
+          description: Only with import, importer role (contract §6.7).
         deleted_by:
           type: string
-          description: Only with import, importer role (data_format.md §6.10).
+          description: Only with import, importer role (contract §6.7).
         deleted_bench:
           type: string
-          description: Only with import, importer role (data_format.md §6.10).
+          description: Only with import, importer role (contract §6.7).
         deleted_was_current:
           type: boolean
-          description: A run's only (E11). Only with import, importer role (data_format.md §6.10); kept as sent, and nothing is handed on.
+          description: A run's only (E11). Only with import, importer role (contract §6.7); kept as sent, and nothing is handed on.
     DeleteRequest:
       description: E11's delete body.
       allOf:
@@ -3026,7 +3033,7 @@ components:
           type: object
           description: |
             What went, what expired included, so the app knows which of its trash entries are
-            gone (data_format.md §6.7). Both lists empty when nothing went.
+            gone (contract §6.4). Both lists empty when nothing went.
           required: [runs, artifacts]
           properties:
             runs:
@@ -3040,7 +3047,7 @@ components:
           description: |
             In a project's own storages (declared), this project's blobs nothing references
             now, by store_id written as a decimal string (`"2"`); the app deletes them through
-            its outbox, in S4's steps (data_format.md §6.7). For each storage exactly what S3
+            its outbox, in S4's steps (contract §6.4). For each storage exactly what S3
             lists for this project then: what a replaced or deleted file left too, not only what
             this purge freed, none S4 settled. Absent when there is none; a storage with none is
             not a key.
@@ -3050,7 +3057,7 @@ components:
             items: {$ref: "#/components/schemas/Version"}
     BlobsByProject:
       type: object
-      description: 'Blobs of a declared storage by project, `{"<project_id>": ["sha256:<hex>"]}`; a blob is a project''s (data_format.md §3.2).'
+      description: 'Blobs of a declared storage by project, `{"<project_id>": ["sha256:<hex>"]}`; a blob is a project''s (contract §7.2).'
       propertyNames: {$ref: "#/components/schemas/ProjectId"}
       additionalProperties: {$ref: "#/components/schemas/VersionList"}
     BlobsToDelete:
@@ -3083,7 +3090,7 @@ components:
     LibraryItem:
       type: object
       description: |
-        One version of a library item (data_format.md §4.16). Identity `<id>@<version>` within
+        One version of a library item (contract §5.16). Identity `<id>@<version>` within
         its kind, compared exactly; content `content_sha256`. Created once, never overwritten.
         In the list, without manifest.
       required: [format_version, kind, id, version, content_sha256, contains_code, archive]
@@ -3096,7 +3103,7 @@ components:
         version: {type: string}
         content_sha256: {$ref: "#/components/schemas/Sha256Hex"}
         content_bytes: {type: integer, minimum: 0}
-        manifest: {type: object, description: "The kind's manifest, verbatim (data_format.md §4.16)."}
+        manifest: {type: object, description: "The kind's manifest, verbatim (contract §5.16)."}
         contains_code: {type: boolean, description: "Holds Python a PC would run; only a publisher login publishes it. The publisher's word: the installing PC looks in the archive itself."}
         archive: {$ref: "#/components/schemas/File"}
         missing: {$ref: "#/components/schemas/Missing"}
@@ -3120,7 +3127,7 @@ components:
     MultipartBody:
       type: object
       description: |
-        A multipart body (multipart/form-data up, multipart/mixed down; data_format.md §3.3).
+        A multipart body (multipart/form-data up, multipart/mixed down; contract §6.2).
         The first part, named `json`, is the object (application/json, plain: neither the body
         nor a part carries a `Content-Encoding`). Every other part is named `sha256:<64 hex>`
         of its bytes, carries the file's mimetype as Content-Type and a `filename` hint, and is
@@ -3148,7 +3155,7 @@ components:
     Info:
       type: object
       description: |
-        /info (web_api_spec.md §3.1): exactly these fields. Without a token it answers `401`,
+        /info (contract §3.3): exactly these fields. Without a token it answers `401`,
         its envelope's details holding `api_versions` and `server` only.
       required: [server, api_versions, server_time, limits, calls, boards_registered, user]
       properties:
@@ -3168,13 +3175,13 @@ components:
             max_file_bytes:
               type: integer
               minimum: 1
-              description: The largest file B1 takes alone (data_format.md §3.4b); the app checks it before sending.
+              description: The largest file B1 takes alone (contract §6.6); the app checks it before sending.
             retention_days:
               type: integer
               minimum: 1
               description: |
                 How long a deleted run or artifact is kept before E13 removes it for good, in
-                days (90 unless the server's administrator set another; data_format.md §6.7).
+                days (90 unless the server's administrator set another; contract §6.4).
                 The app shows from it when a deleted item goes.
         calls:
           type: array
@@ -3233,7 +3240,7 @@ components:
                 description: What the app shows for this user (the `name` again when the server has no other).
     ErrorEnvelope:
       type: object
-      description: web_api_spec.md §5. `message` is one sentence the app shows.
+      description: contract §4.1. `message` is one sentence the app shows.
       required: [error]
       properties:
         error:

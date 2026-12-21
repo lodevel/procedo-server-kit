@@ -40,6 +40,7 @@ from .evidence_store import DELETED, RESULT_FILE, EvidenceError
 from .evidence_store_fs import read_json_file
 from .evidence_store_fs_shared import _staged_manifest
 from .evidence_tree import safe_relative
+from .project_api_blobs import ApiBlobs
 from .report_export import RECORD_BYTES
 
 #: The Run a push first built, its bytes kept beside the staged run until the push lands.
@@ -95,7 +96,7 @@ class Seen:
             self._blobs.update((project_id, s) for s in sha256s)
 
 
-def push_run(api: ApiWire, seen: Seen, e: dict, payload: Path, store_id: int) -> dict:
+def push_run(blobs: ApiBlobs, seen: Seen, e: dict, payload: Path, store_id: int) -> dict:
     """E1: the staged run's JSON and parts; the answer (``saved`` or ``already``)."""
     run_id, project = e["manifest"]["run_id"], e["project_id"]
     m = _staged_manifest(payload)
@@ -116,7 +117,7 @@ def push_run(api: ApiWire, seen: Seen, e: dict, payload: Path, store_id: int) ->
 
     wanted = [s for s in files if not seen.held(project, s)]
     try:
-        answer = _sent_whole(api, "pushRun", ("projects", project, "runs"), sent, wanted, part)
+        answer = _sent_whole(blobs, "pushRun", ("projects", project, "runs"), sent, wanted, part)
     except ApiError as exc:
         if exc.code != DELETED:
             raise
@@ -128,7 +129,7 @@ def push_run(api: ApiWire, seen: Seen, e: dict, payload: Path, store_id: int) ->
     return answer
 
 
-def push_artifact(api: ApiWire, seen: Seen, e: dict, payload: Path, store_id: int) -> dict:
+def push_artifact(blobs: ApiBlobs, seen: Seen, e: dict, payload: Path, store_id: int) -> dict:
     """E10: a report or an export with its file as a part and its record as ``info``; a draft
     as its content, naming the version the person read. A draft someone else saved since is
     refused (``changed``), and so is a name a manager deleted (``deleted``): kept on this PC,
@@ -169,7 +170,7 @@ def push_artifact(api: ApiWire, seen: Seen, e: dict, payload: Path, store_id: in
     wanted = [] if kind == "draft" or seen.held(project, sha256) else [sha256]
     path = ("projects", project, "artifacts")
     try:
-        answer = _sent_whole(api, "pushArtifact", path, json_bytes(body), wanted, part)
+        answer = _sent_whole(blobs, "pushArtifact", path, json_bytes(body), wanted, part)
     except ApiError as exc:
         if exc.code != DELETED:
             raise
@@ -207,7 +208,7 @@ def save_board_entries(api: ApiWire, project_id: str, key: str, entries: list[di
 
 
 def _sent_whole(
-    api: ApiWire,
+    blobs: ApiBlobs,
     op: str,
     path: tuple[str, ...],
     body: bytes,
@@ -216,11 +217,14 @@ def _sent_whole(
     *,
     importing: bool = False,
 ) -> dict:
-    """The write with the parts ``wanted``; a ``409 missing_files`` puts the ones it names
-    back and sends the same JSON once more (§3.5). One this push does not hold is ``corrupt``:
-    the JSON names a file the outbox does not have. *importing*: *body* says ``"import":
-    true`` (the wire refuses it where the server takes no import, contract §6.1)."""
-    sending = [part(s) for s in wanted]
+    """The write with the parts ``wanted``, each too large to ride sent alone first
+    (:meth:`ApiBlobs.riding`, for the project ``path`` names); a ``409 missing_files`` puts the
+    ones it names back and sends the same JSON once more (§3.5). One this push does not hold is
+    ``corrupt``: the JSON names a file the outbox does not have. *importing*: *body* says
+    ``"import": true`` (the wire refuses it where the server takes no import, contract §6.1)."""
+    api, owner = blobs.session.wire, path[1]
+    wanted_parts = [part(s) for s in wanted]
+    sending = blobs.riding(owner, wanted_parts, len(body))
     try:
         return api.call(
             op, "POST", path, body=body, parts=sending or None, importing=importing
@@ -229,13 +233,14 @@ def _sent_whole(
         missing = exc.details.get("missing") if exc.code == "missing_files" else None
         if not isinstance(missing, list):
             raise
-        named = {p.version for p in sending}
+        named = {p.version for p in wanted_parts}
         try:
-            sending += [part(str(v).removeprefix("sha256:")) for v in missing if v not in named]
+            more = [part(str(v).removeprefix("sha256:")) for v in missing if v not in named]
         except (KeyError, OSError) as lost:
             raise EvidenceError(
                 "corrupt", f"the server lacks a file this push does not hold ({op})"
             ) from lost
+    sending = blobs.riding(owner, sending + more, len(body))
     return api.call(op, "POST", path, body=body, parts=sending or None, importing=importing).data
 
 

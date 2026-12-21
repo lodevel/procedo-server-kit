@@ -1,4 +1,4 @@
-"""The error envelope (web_api_spec.md §5) and the codes the evidence calls add (data_format.md §7).
+"""The error envelope (contract §4.1) and the codes the evidence calls add (contract §4.4).
 
 Every refusal is an ``ApiError``; the HTTP layer turns it into a status and the envelope
 ``{"error": {code, kind, request_id, message, path?, retry_after_s, details}}``.

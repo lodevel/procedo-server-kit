@@ -61,6 +61,13 @@ def missing_sentence(name: str, why: str) -> str:
     return _RUN_GONE if why == RUN_DELETED else missing_text(name, why)
 
 
+def missing_named(name: str, why: str) -> str:
+    """:func:`missing_sentence` with the file's name, as the page names it after the sentence
+    when the run is deleted: ``Picture not available: its run was deleted. (scope_1.png)``."""
+    said = missing_sentence(name, why)
+    return f"{said} ({name})" if why == RUN_DELETED else said
+
+
 def _placeholder(name: str, why: str) -> str:
     """What the page shows in place of a file it cannot show, and its name."""
     if why == RUN_DELETED:

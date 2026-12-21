@@ -10,7 +10,8 @@
   arrives; the next attempt asks for the rest (``Range``), and what arrived is checked against
   its sha256 before it is used.
 * **One download per file at a time.** A second request for a file being downloaded waits for
-  the first and takes what it brought (single-flight, by owner and version).
+  the first and takes what it brought (single-flight, by the file it lands in: two stores of
+  one server share it).
 * **A failed storage is remembered briefly.** A download that could not reach the server makes
   the next ones fail at once with the same reason for :data:`FAILED_FOR_S` seconds, so a pass
   with many files does not knock on a dead server for each; the next pass tries again.
@@ -38,6 +39,9 @@ from .project_store import PART_MAX, version_of
 FAILED_FOR_S = 30.0
 #: The kinds of failure that are the storage's, not one file's.
 _UNREACHABLE = frozenset({"unreachable", "timeout", "auth"})
+#: The lock of each file being downloaded, by the file it lands in (:meth:`ApiBlobs.cached`).
+_FLIGHTS: dict[Path, threading.Lock] = {}
+_FLIGHTS_GUARD = threading.Lock()
 
 
 def _hex(version: str) -> str:
@@ -55,7 +59,6 @@ class ApiBlobs:
         self.cache_dir = Path(cache_dir)
         self._clock = clock
         self._guard = threading.Lock()
-        self._flights: dict[tuple[str, str], threading.Lock] = {}
         self._failed: tuple[float, EvidenceError] | None = None
 
     def _segments(self, owner: str, version: str, store_id: int | None = None) -> tuple[str, ...]:
@@ -83,29 +86,36 @@ class ApiBlobs:
     def parts(
         self, owner: str, files: Mapping[str, bytes], body: dict, ctx: OpContext | None = None
     ) -> list[Part]:
-        """The parts a JSON request carries for *files* (name -> bytes), each larger one sent
-        alone first (B1), and as many more as keep the request under the server's
-        ``max_upload_bytes`` with *body*, its JSON."""
+        """The parts a JSON request carries for *files* (name -> bytes), *body* its JSON
+        (:meth:`riding`)."""
         distinct = {version_of(data): (name, data) for name, data in files.items()}
-        alone = {v for v, (_n, data) in distinct.items() if len(data) > PART_MAX}
+        found = [
+            Part(v, name, mimetype(name), data) for v, (name, data) in sorted(distinct.items())
+        ]
+        return self.riding(owner, found, len(json_bytes(body)), ctx)
+
+    def riding(
+        self, owner: str, parts: list[Part], body_size: int, ctx: OpContext | None = None
+    ) -> list[Part]:
+        """Of *parts* (each a distinct content), the ones a JSON request of *body_size* bytes
+        carries: each larger than 1 MiB is sent alone first (B1), and as many more as keep the
+        request under the server's ``max_upload_bytes``."""
+        alone = {p.version for p in parts if len(p.data) > PART_MAX}
         room = self.session.limit("max_upload_bytes")
         if room is not None:
             riding = sorted(
-                (v for v in distinct if v not in alone), key=lambda v: -len(distinct[v][1])
+                (p for p in parts if p.version not in alone), key=lambda p: -len(p.data)
             )
-            total = len(json_bytes(body)) + sum(len(distinct[v][1]) + 512 for v in riding)
-            for v in riding:
+            total = body_size + sum(len(p.data) + 512 for p in riding)
+            for p in riding:
                 if total <= room:
                     break
-                alone.add(v)
-                total -= len(distinct[v][1]) + 512
-        for v in sorted(alone):
-            self.upload(owner, distinct[v][1], ctx)
-        return [
-            Part(v, name, mimetype(name), data)
-            for v, (name, data) in sorted(distinct.items())
-            if v not in alone
-        ]
+                alone.add(p.version)
+                total -= len(p.data) + 512
+        for p in sorted(parts, key=lambda p: p.version):
+            if p.version in alone:
+                self.upload(owner, p.data, ctx)
+        return [p for p in parts if p.version not in alone]
 
     # -- down ------------------------------------------------------------------------------
 
@@ -133,6 +143,38 @@ class ApiBlobs:
         atomic_write.replace(temp, dest)
         return dest
 
+    def alone(
+        self,
+        owner: str,
+        version: str,
+        size: object,
+        ctx: OpContext | None = None,
+        store_id: int | None = None,
+    ) -> bytes | None:
+        """The bytes of a file an answer listed without its part and without naming it missing:
+        downloaded (B2, :meth:`taken`) when it is over 1 MiB, the size the answer states;
+        ``None`` for one of at most 1 MiB, which rides as a part, so it is not there."""
+        if not isinstance(size, int) or size <= PART_MAX:
+            return None
+        return self.taken(owner, version, size, ctx, store_id)
+
+    def taken(
+        self,
+        owner: str,
+        version: str,
+        size: int,
+        ctx: OpContext | None = None,
+        store_id: int | None = None,
+    ) -> bytes:
+        """The bytes of *version* (:meth:`kept`), for a caller that keeps its own copy: this
+        PC's cache lets go of its one, under the file's lock (a second caller then downloads it
+        again, never finds it half gone)."""
+        with self._flight(owner, version):
+            kept = self._kept(owner, version, size, ctx, store_id)
+            data = kept.read_bytes()
+            kept.unlink(missing_ok=True)
+        return data
+
     def kept(
         self,
         owner: str,
@@ -144,25 +186,31 @@ class ApiBlobs:
         """The bytes of *version* in this PC's cache (:meth:`cached`), downloaded first when
         they are not there whole."""
         with self._flight(owner, version):
-            kept = self.cached(owner, version)
-            if kept.is_file() and kept.stat().st_size == size:
-                return kept
-            self._refuse_while_failed()
-            try:
-                self._get(self._segments(owner, version, store_id), version, size, kept, ctx)
-            except EvidenceError as exc:
-                if exc.kind in _UNREACHABLE:
-                    with self._guard:
-                        self._failed = (self._clock() + FAILED_FOR_S, exc)
-                raise
-            with self._guard:
-                self._failed = None
+            return self._kept(owner, version, size, ctx, store_id)
+
+    def _kept(
+        self, owner: str, version: str, size: int, ctx: OpContext | None, store_id: int | None
+    ) -> Path:
+        """:meth:`kept` with the file's lock held."""
+        kept = self.cached(owner, version)
+        if kept.is_file() and kept.stat().st_size == size:
             return kept
+        self._refuse_while_failed()
+        try:
+            self._get(self._segments(owner, version, store_id), version, size, kept, ctx)
+        except EvidenceError as exc:
+            if exc.kind in _UNREACHABLE:
+                with self._guard:
+                    self._failed = (self._clock() + FAILED_FOR_S, exc)
+            raise
+        with self._guard:
+            self._failed = None
+        return kept
 
     def _flight(self, owner: str, version: str) -> threading.Lock:
         """The lock one file's download holds: a second caller waits for the first."""
-        with self._guard:
-            return self._flights.setdefault((owner, version), threading.Lock())
+        with _FLIGHTS_GUARD:
+            return _FLIGHTS.setdefault(self.cached(owner, version), threading.Lock())
 
     def _refuse_while_failed(self) -> None:
         with self._guard:

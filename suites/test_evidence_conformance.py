@@ -35,6 +35,7 @@ import itertools
 import json
 import math
 import os
+import random
 import re
 import shutil
 import time
@@ -603,6 +604,50 @@ def a_raw_png_is_stored_compressed_once_and_reads_back_as_stored(s: Storage, mon
         for name, data in stored.items():
             assert (folder / name).read_bytes() == data, name
             assert len(data) < len(raw[name])
+
+
+#: The largest file that rides as a part of a JSON request or answer (contract 6.2): one larger
+#: travels alone (B1 up, B2 down).
+PART_MAX = 1 << 20
+
+
+def large_files(seed: int) -> dict[str, bytes]:
+    """A run's files around the part limit: a 2 MiB picture, one of exactly 1 MiB (it rides)
+    and one a byte over (it travels alone); random, so no storage shrinks them."""
+    rng = random.Random(seed)
+    return {
+        "scope.png": PNG + rng.randbytes(2 * PART_MAX - len(PNG)),
+        "edge.bin": rng.randbytes(PART_MAX),
+        "over.bin": rng.randbytes(PART_MAX + 1),
+    }
+
+
+def large_page(seed: int) -> bytes:
+    """A report page or an export over 1 MiB (a page holding its pictures)."""
+    return b"<html>" + random.Random(seed).randbytes(PART_MAX) + b"</html>"
+
+
+@conformance(
+    "write_run", "read_run", "write_artifact", "read_artifact",
+    rules=("B1.upload", "B2.download"),
+)  # fmt: skip
+def files_over_one_mib_read_back_whole(s: Storage, monkeypatch) -> None:
+    """A run with a 2 MiB picture, a file of exactly 1 MiB and one a byte over, a report and an
+    export over 1 MiB: a second bench reads back every byte (over the JSON API the large ones
+    travel alone, contract 6.6), on every storage."""
+    store = s.open()
+    files = {"results.json": json.dumps(_record(AX_B)), **large_files(1)}
+    run = store.write_run(PID, AX_B, TID1, _manifest(AX_B), files)
+    page, export = large_page(2), large_page(3)
+    store.write_artifact("report", PID, AX_B, "r.html", page, PLAIN, sidecar=_report(AX_B, 0)[1])
+    store.write_artifact("export", PID, "", "e.docx", export, PLAIN, sidecar=_export(0)[1])
+    _pushed(store, 3)
+    assert store.quarantined_items(PID) == []
+
+    reader = s.open(M2)
+    _same_files(reader, AX_B, TID1, run.run_id, files)
+    assert _page(reader, "report", AX_B, "r.html") in (page, None)
+    assert reader.read_artifact("export", PID, "", "e.docx") == export
 
 
 @conformance("write_run", "list_runs", "read_run", "write_artifact", "read_artifact")

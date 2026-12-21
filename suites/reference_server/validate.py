@@ -1,8 +1,8 @@
-"""What a well-formed object is (data_format.md §2, §4), checked before anything is written.
+"""What a well-formed object is (contract §2, §5), checked before anything is written.
 
 Every check refuses with ``400 bad_request`` (kind ``invalid``) and one sentence naming the
-field. An optional field may be absent or ``null`` (§2), and is stored without it: an answer
-leaves out a field it has no value for. ``""`` is refused where it would mean "not known" (a
+field. An optional field may be absent or ``null`` (contract §2.2), and is stored without it: an
+answer leaves out a field it has no value for. ``""`` is refused where it would mean "not known" (a
 board's or a test's name); a board's three names never begin or end with a blank.
 """
 
@@ -24,7 +24,7 @@ TIME_MS = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z")
 RUN_ID = re.compile(r"(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})Z_[0-9a-f]{16}")
 MACHINE_ID = re.compile(r"[0-9a-f]{8}")
 PROJECT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-TEST_ID = PROJECT_ID  # a test's hidden id: a lower-case UUID too (§2)
+TEST_ID = PROJECT_ID  # a test's hidden id: a lower-case UUID too (contract §2.3)
 
 VERDICTS = ("PASS", "FAIL", "ERROR", "ABORTED", "PARTIAL", "SKIP")
 FILE_ROLES = ("record", "log", "functions", "definition", "attachment")
@@ -46,7 +46,7 @@ CRITERION_KINDS = (
     "expr",
 )
 ARTIFACT_KINDS = ("report", "export", "draft")
-OVERRIDE_VALUES = VERDICTS  # an override sets one of a run's verdicts (§4.9)
+OVERRIDE_VALUES = VERDICTS  # an override sets one of a run's verdicts (contract §5.9)
 RUN_ID_SHAPE = "YYYY-MM-DDTHH-MM-SSZ_<16 hex>"
 
 RUN_FORMAT = 2
@@ -57,20 +57,21 @@ ARTIFACT_FORMAT = 2
 
 
 def nfc(name: str) -> str:
-    """How a name is stored (§2): its Unicode NFC form."""
+    """How a name is stored (contract §2.4): its Unicode NFC form."""
     if faults.on("2.4.nfc"):
         return name
     return unicodedata.normalize("NFC", name)
 
 
 def name_key(name: str) -> str:
-    """How two names compare (§2): Unicode NFC, then full case folding."""
+    """How two names compare (contract §2.4): Unicode NFC, then full case folding."""
     return unicodedata.normalize("NFC", nfc(name).casefold())
 
 
 def drop_nulls(obj: dict, keep: tuple[str, ...] = ()) -> dict:
-    """The object less its ``null`` fields: absent and ``null`` are one in a request (§2), and
-    an answer leaves out a field it has no value for, except where ``null`` is a value."""
+    """The object less its ``null`` fields: absent and ``null`` are one in a request (contract
+    §2.2), and an answer leaves out a field it has no value for, except where ``null`` is a
+    value."""
     return {key: value for key, value in obj.items() if value is not None or key in keep}
 
 
@@ -107,7 +108,8 @@ def is_int(value: object) -> bool:
 
 
 def load_json(data: bytes, what: str) -> dict:
-    """A JSON object, strictly: UTF-8, and no NaN or infinity as a number (§2, Numbers)."""
+    """A JSON object, strictly: UTF-8, and no NaN or infinity as a number (contract §2.8,
+    Numbers)."""
 
     def refuse_constant(name: str) -> None:
         raise ValueError(f"{name} is not a JSON number")
@@ -148,7 +150,7 @@ def opt_str(obj: dict, key: str, where: str, *, empty: bool = True) -> str | Non
         raise bad_request(f"The {where}'s {key} must be a string.")
     if not empty and value == "":
         raise bad_request(
-            f'The {where}\'s {key} is ""; leave it out (or null) for "none" (data_format.md §2).'
+            f'The {where}\'s {key} is ""; leave it out (or null) for "none" (contract §2).'
         )
     return value
 
@@ -164,16 +166,17 @@ def nullable_str(obj: dict, key: str, where: str) -> str | None:
 
 
 def check_board_name(value: str, what: str) -> str:
-    """A board's serial, part number or revision: never "" and no blank at either end (§2)."""
+    """A board's serial, part number or revision: never "" and no blank at either end (contract
+    §2.6)."""
     if value == "" and not faults.on("2.6.empty-value-400"):
-        raise bad_request(f'The {what} is ""; leave it out for "none" (data_format.md §2).')
+        raise bad_request(f'The {what} is ""; leave it out for "none" (contract §2).')
     if value != value.strip() and not faults.on("2.6.blanks-400"):
-        raise bad_request(f"The {what} {value!r} begins or ends with a blank (data_format.md §2).")
+        raise bad_request(f"The {what} {value!r} begins or ends with a blank (contract §2).")
     return value
 
 
 def string_values(obj: dict, key: str, where: str) -> None:
-    """``extra``, ``fields``: the project's own fields, each value a string (§2)."""
+    """``extra``, ``fields``: the project's own fields, each value a string (contract §2.8)."""
     value = opt_object(obj, key, where)
     if faults.on("2.8.own-fields-strings"):
         return
@@ -298,7 +301,7 @@ def import_flag(body: dict) -> bool:
 
 
 def validate_run(run: dict) -> None:
-    """A Run as E1 receives it (§4.5–§4.8)."""
+    """A Run as E1 receives it (contract §5.5–§5.8)."""
     where = "run"
     format_version(run, "run", RUN_FORMAT)
     req_pattern(run, "run_id", where, RUN_ID, RUN_ID_SHAPE)
@@ -395,7 +398,7 @@ def _validate_phases(phases: list) -> None:
 
 
 def validate_file_ref(item: object, where: str) -> None:
-    """A RunFile (§4.8): a reference to a storage."""
+    """A RunFile (contract §5.8): a reference to a storage."""
     if not isinstance(item, dict):
         raise bad_request(f"Each {where} must be a JSON object.")
     req_str(item, "name", where, empty=False)
@@ -410,7 +413,7 @@ def validate_file_ref(item: object, where: str) -> None:
 def validate_artifact(
     art: dict, *, blank_serial_ok: bool = False, info_optional: bool = False
 ) -> None:
-    """An Artifact as E10 receives it (§4.10).
+    """An Artifact as E10 receives it (contract §5.10).
     ``blank_serial_ok``: a report or draft may have serial ``""``, a fault; ``info_optional``:
     a report may come without its record, a fault."""
     where = "artifact"
@@ -435,7 +438,9 @@ def validate_artifact(
     string_values(art, "fields", where)
     opt_object(art, "info", where)
     if kind == "report" and art.get("info") is None and not info_optional:
-        raise bad_request("A report is its record: it carries info, a JSON object (§5.10).")
+        raise bad_request(
+            "A report is its record: it carries info, a JSON object (contract §5.10)."
+        )
     opt_time(art, "generated", where)
     opt_str(art, "verdict", where)
     opt_str(art, "operator", where)
@@ -459,7 +464,7 @@ def validate_artifact(
 
 
 def validate_annotation_entry(entry: object, *, any_value: bool = False) -> None:
-    """An AnnotationEntry (§4.9); ``any_value``: an override takes any value, a fault."""
+    """An AnnotationEntry (contract §5.9); ``any_value``: an override takes any value, a fault."""
     if not isinstance(entry, dict):
         raise bad_request("Each annotation entry must be a JSON object.")
     where = "annotation entry"
@@ -484,7 +489,7 @@ def validate_annotation_entry(entry: object, *, any_value: bool = False) -> None
 
 
 def validate_board_entry(entry: object) -> None:
-    """A BoardEntry (§4.11)."""
+    """A BoardEntry (contract §5.11)."""
     if not isinstance(entry, dict):
         raise bad_request("Each board entry must be a JSON object.")
     where = "board entry"

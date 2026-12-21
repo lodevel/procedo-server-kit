@@ -31,6 +31,9 @@ import server_dataset  # noqa: E402  (suites/)
 import server_target  # noqa: E402  (suites/)
 
 NEEDED = (server_target.SERVER_ENV, "PROCEDO_KIT_BENCH_TOKEN", "PROCEDO_KIT_MANAGER_TOKEN")
+#: What stops a fill or a verify before any comparison (exit 2): the data set's own refusals, the
+#: board registration's, and a write the suites' helpers assert on (a run, E15).
+SETUP_FAULTS = (server_dataset.DatasetError, server_target.pytest.fail.Exception, AssertionError)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -62,8 +65,8 @@ def main(argv: list[str] | None = None) -> int:
                   f"reads, {len(written['blobs'])} blobs) and {args.manifest}.")  # fmt: skip
             return 0
         problems = server_dataset.verify(base, args.manifest)
-    except (server_dataset.DatasetError, server_target.pytest.fail.Exception) as exc:
-        print(f"kit_data: {exc}", file=sys.stderr)  # the board registration's too
+    except SETUP_FAULTS as exc:
+        print(f"kit_data: {exc}", file=sys.stderr)
         return 2
     for problem in problems:
         print(f"DIFFERS  {problem}")

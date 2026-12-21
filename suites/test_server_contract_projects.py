@@ -1180,6 +1180,48 @@ def test_a_move_already_made_is_a_replay_writing_nothing(api):
     project.nothing_since(before)
 
 
+@pytest.mark.rule("P9.replay")
+def test_a_case_only_move_already_made_is_a_replay_writing_nothing(api):
+    """A move differing only by case (§2.10), sent again once made: the folder is spelled so
+    already, so it is ``saved`` and writes nothing."""
+    project = api.create(a_test())
+    files = project.read()["files"]
+    folder = {p.split("/")[-1]: files[p]["version"] for p in a_test()}
+    move = {"path": "tests/T1", "replaces_folder": folder, "move_to": "tests/t1"}
+    assert ok(project.push([move]))["results"][0]["status"] == "saved"
+    before = project.mark()
+    [again] = ok(project.push([move]))["results"]
+    assert again["status"] == "saved", again
+    project.nothing_since(before)
+
+
+@pytest.mark.rule("2.10.file-and-folder")
+def test_a_path_both_a_file_and_a_folder_or_named_twice_by_case_is_refused(api):
+    """§2.10, P11: two paths one by case folding, or a file under a file's name, refuse the new
+    project, ``400``, nothing made; P9: a write or a move putting a path under a file's name is
+    ``refused``, kind ``invalid``, nothing written."""
+    for files in (
+        {**a_test(), "functions/Notes.md": "a\n", "functions/notes.md": "b\n"},
+        {**a_test(), "functions/rails.py": "RAIL = 5\n", "functions/rails.py/x.md": "x\n"},
+    ):
+        made = api.create(files, expect=400)
+        refused(made.made, 400, "bad_request", "invalid")
+        assert api.get(made.path()).status == 404, files
+    project = api.create(
+        {**a_test(), "functions/rails.py": "RAIL = 5\n", "functions/lib/a.py": "A = 1\n"}
+    )
+    files = project.read()["files"]
+    folder = {"a.py": files["functions/lib/a.py"]["version"]}
+    before = project.mark()
+    changes = [
+        {"path": "functions/rails.py/x.md", "replaces": None, **text("x\n")},
+        {"path": "functions/lib", "replaces_folder": folder, "move_to": "functions/rails.py/lib"},
+    ]
+    results = ok(project.push(changes))["results"]
+    assert [(r["status"], r.get("kind")) for r in results] == [("refused", "invalid")] * 2, results
+    project.nothing_since(before)
+
+
 @pytest.mark.rule("P9.replay-no-token")
 def test_a_request_sent_again_moves_no_token_and_p3_brings_nothing(api):
     """The same P9 again (§6.3 P9): every change already satisfied, it writes nothing, so its

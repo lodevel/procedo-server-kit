@@ -42,7 +42,7 @@ from .state import State, User
 from .validate import PROJECT_ID, RUN_ID, RUN_ID_SHAPE, TEST_ID, load_json
 
 SERVER_NAME = "procedo-reference"
-ANY = None  # any login the server knows: every login reads (§5.2)
+ANY = None  # any login the server knows: every login reads (contract §3.5)
 OWN = "own"  # the handler checks the role itself (the manager calls)
 BENCH = frozenset({"bench"})
 PUBLISH = frozenset({"bench", "publisher"})  # L3: the handler checks an item with code
@@ -51,7 +51,7 @@ BLOB = ("storages", "{store_id}", "blobs", "{owner}", "{sha256}")
 
 
 def info(call: Call) -> Answer:
-    """``GET /api/v1/info``: the contract's ``Info``, exactly its fields (web_api_spec.md §3.1)."""
+    """``GET /api/v1/info``: the contract's ``Info``, exactly its fields (contract §3.3)."""
     state, user = call.state, call.user
     return Answer(
         {
@@ -76,7 +76,7 @@ def info(call: Call) -> Answer:
 
 
 def users(call: Call) -> Answer:
-    """U1 ``GET /users``: the server's active users (§6.8)."""
+    """U1 ``GET /users``: the server's active users (contract §6.8)."""
     return Answer(offer.users_answer(call.state.people or []))
 
 
@@ -87,14 +87,14 @@ class Route:
     handler: Callable[[Call], Answer]
     roles: frozenset | str | None
     multipart: bool = False
-    importable: bool = False  # it takes "import": true (§6.7), with the importer role
-    raw: bool = False  # the body is a file's bytes themselves (§3.4b)
+    importable: bool = False  # it takes "import": true (contract §6.7), with the importer role
+    raw: bool = False  # the body is a file's bytes themselves (contract §6.6)
     held_first: bool = False  # 404 for a project whose files are not here, before the body
     #: The query parameters the call defines, checked with the request's form, before the
-    #: login's roles and before what the call names (§2.11, §2.13); None: the call checks its
-    #: own (E2, E8: an undefined one is ``unsupported_filter``).
+    #: login's roles and before what the call names (contract §2.11, §2.13); None: the call checks
+    #: its own (E2, E8: an undefined one is ``unsupported_filter``).
     query: frozenset[str] | None = frozenset()
-    #: The call's id in §6.1 (``info`` for discovery): an optional one this server does not
+    #: The call's id in contract §6.1 (``info`` for discovery): an optional one this server does not
     #: offer answers ``501`` (``offer``). P2 with ``since`` is P3, P4 with ``names`` is P5.
     call: str = ""
 
@@ -276,7 +276,7 @@ def _match(method: str, segments: list[str]) -> tuple[Route, dict[str, str]]:
             f"This call takes {' or '.join(sorted(allowed))} only.",
             headers={"Allow": ", ".join(sorted(allowed))},
         )
-    # §4.3: a call this server does not take is 501 unsupported, never a 404 (which the app
+    # contract §4.3: a call this server does not take is 501 unsupported, never a 404 (which the app
     # reads as proof that an item is absent)
     if faults.on("2.1.two-methods"):
         raise not_found("No such call.")
@@ -288,7 +288,8 @@ def _check_params(params: dict[str, str]) -> None:
         raise bad_request("A project is named by its project_id, a lower-case UUID.")
     if "run_id" in params and RUN_ID.fullmatch(params["run_id"]) is None:
         raise bad_request(f"A run_id is {RUN_ID_SHAPE}.")
-    # §2.5: a malformed {test_id} (P8, P8b, P10, E6) is refused before the project is looked at
+    # contract §2.5: a malformed {test_id} (P8, P8b, P10, E6) is refused before the project is
+    # looked at
     malformed = "test_id" in params and TEST_ID.fullmatch(params["test_id"]) is None
     if malformed and not faults.on("2.5.malformed-test-id-400-first"):
         raise bad_request("A test is named here by its test_id, a lower-case UUID.")
@@ -296,7 +297,7 @@ def _check_params(params: dict[str, str]) -> None:
 
 def _query_pairs(query: str) -> list[tuple[str, str]]:
     """The query's parameters, each value percent-decoded once; a ``+`` is a plus, never a
-    blank (§3.1: a part number may hold one)."""
+    blank (contract §3.1: a part number may hold one)."""
     if not faults.on("3.1.query-plus"):
         query = query.replace("+", "%2B")
     pairs = parse_qsl(query, keep_blank_values=True)
@@ -306,8 +307,8 @@ def _query_pairs(query: str) -> list[tuple[str, str]]:
 
 
 def _named_first(call: Call) -> None:
-    """The fault of §2.13's roles before the item: what the path names looked for before the
-    login's roles, so an unknown project, run or storage is ``404`` whoever asks."""
+    """The fault of contract §2.13's roles before the item: what the path names looked for before
+    the login's roles, so an unknown project, run or storage is ``404`` whoever asks."""
     state, params = call.state, call.params
     project = state.projects.get(params.get("project_id", ""))
     if "project_id" in params and project is None:
@@ -321,7 +322,7 @@ def _named_first(call: Call) -> None:
 
 def _check_role(route: Route, call: Call) -> None:
     """A write needs a role that allows it: the call's, or the importer's with ``"import":
-    true`` where the call takes an import (§5.2). Else ``403 forbidden``."""
+    true`` where the call takes an import (contract §6.7). Else ``403 forbidden``."""
     roles = call.user.roles
     if faults.on("3.5.every-login-reads") and route.call == "E8":  # a read needing a role
         if "bench" not in roles:
@@ -393,7 +394,7 @@ class _Handler(BaseHTTPRequestHandler):
     do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _refuse_method
 
     def handle_expect_100(self) -> bool:
-        """A body over the call's limit is refused before it is sent (§3.3, §3.4b, web §7)."""
+        """A body over the call's limit is refused before it is sent (contract §3.3, §6.6, §3.6)."""
         length = self.headers.get("Content-Length", "")
         if faults.on("3.6.too-large-before-body"):
             return super().handle_expect_100()
@@ -404,7 +405,7 @@ class _Handler(BaseHTTPRequestHandler):
         return super().handle_expect_100()
 
     def _names_nothing(self) -> ApiError | None:
-        """The fault of §2.13's size first: a request over its limit naming a project or a
+        """The fault of contract §2.13's size first: a request over its limit naming a project or a
         storage the server does not hold answered ``404``, not ``413``. None otherwise."""
         if not faults.on("2.13.too-large-first"):
             return None
@@ -419,7 +420,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _limit(self) -> tuple[str, int]:
         """The limit on this request's body: ``max_file_bytes`` for a large file's upload (B1,
-        §3.4b), ``max_upload_bytes`` for every other request."""
+        contract §6.6), ``max_upload_bytes`` for every other request."""
         state = self.server.state
         segments = urlsplit(self.path).path.split("/")[3:]
         upload = self.command == "POST" and len(segments) == len(BLOB)
@@ -437,8 +438,8 @@ class _Handler(BaseHTTPRequestHandler):
         request_id = secrets.token_hex(8)
         state = self.server.state
         self._unread = 0
-        # §2.13, the order of checks: the body's size (411, 413) from the headers, the token
-        # (401), the call (405, 501), the request's form (400: path, query, body), the login's
+        # contract §2.13, the order of checks: the body's size (411, 413) from the headers, the
+        # token (401), the call (405, 501), the request's form (400: path, query, body), the login's
         # roles (403), then the call's own checks (404, 409, ...).
         try:
             body = self._read_body()
@@ -450,7 +451,8 @@ class _Handler(BaseHTTPRequestHandler):
             user = self._authenticate(segments)
             route, params = _match(self.command, segments)
             query = Query(_query_pairs(urlsplit(self.path).query))
-            offer.refuse_unoffered(state.calls, route.call_id(query))  # §6.1: 501, as the call
+            # contract §6.1: 501, as the call
+            offer.refuse_unoffered(state.calls, route.call_id(query))
             if route.call != "E1":  # a run: push_run notes it when a bench's (not an import)
                 offer.note(route.call_id(query))
             _check_params(params)
@@ -475,7 +477,8 @@ class _Handler(BaseHTTPRequestHandler):
                     projects.held_project(call)
             if self.command == "POST":
                 self._parse_body(call, route, body)
-            if route.importable and call.import_asked():  # §6.1: an import, an optional right
+            if route.importable and call.import_asked():
+                # contract §6.1: an import, an optional right
                 offer.refuse_import(state.calls, route.call)
                 offer.note(offer.IMPORT)
             _check_role(route, call)
@@ -542,7 +545,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._wire = data
         multipart = self.headers.get("Content-Type", "").lower().startswith("multipart/")
         if multipart and self.headers.get("Content-Encoding"):
-            # §2.12: a multipart body travels plain; this server refuses one that is not
+            # contract §2.12: a multipart body travels plain; this server refuses one that is not
             raise bad_request("A multipart body is sent plain, with no Content-Encoding.")
         if self.headers.get("Content-Encoding", "").strip().lower() == "gzip":
             data = gunzip(data, "body")
@@ -550,7 +553,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _read_within(self, size: int) -> bytes:
         """The body's *size* bytes, each read waiting at most ``body_timeout`` seconds: a body
-        that stops arriving is ``408 request_timeout`` (§4.3), and the connection closes."""
+        that stops arriving is ``408 request_timeout`` (contract §4.3), and the connection
+        closes."""
         state = self.server.state
         self.connection.settimeout(state.body_timeout)
         try:
@@ -583,7 +587,7 @@ class _Handler(BaseHTTPRequestHandler):
         if header is None and "access_token" in query and faults.on("3.4.header-only"):
             header = f"Bearer {query['access_token']}"
             self.path = urlsplit(self.path).path  # the token taken, the query read no further
-        if header is None:  # no credentials at all: no error code (RFC 6750 §3.1, web §6)
+        if header is None:  # no credentials at all: no error code (RFC 6750 §3.1, contract §3.4)
             raise ApiError(
                 401,
                 "unauthorized" if faults.on("3.4.no-token-401") else "invalid_token",
@@ -607,13 +611,15 @@ class _Handler(BaseHTTPRequestHandler):
                     else 'Bearer error="invalid_token"'
                 },
             )
-        return offer.granted(self.server.state.calls, user)  # §3.5: importer only with import
+        # contract §3.5: importer only with import
+        return offer.granted(self.server.state.calls, user)
 
     def _parse_body(self, call: Call, route: Route, body: bytes) -> None:
         state = call.state
         content_type = self.headers.get("Content-Type", "")
         main = content_type.split(";")[0].strip().lower()
-        if route.raw:  # B1: the file's bytes, application/octet-stream (§6.6), checked as form
+        if route.raw:
+            # B1: the file's bytes, application/octet-stream (contract §6.6), checked as form
             if main != "application/octet-stream" and not state.broken("B1.content-type-400"):
                 raise bad_request("A file's bytes are sent as application/octet-stream.")
             call.raw_body = body
@@ -633,7 +639,7 @@ class _Handler(BaseHTTPRequestHandler):
                 raise bad_request(
                     f"A file over {MAX_PART_BYTES} bytes travels alone, by POST "
                     "/storages/{store_id}/blobs/{owner}/{sha256}, never as a part "
-                    "(data_format.md §3.4b).",
+                    "(contract §6.6).",
                     large=large,
                 )
         elif main == "multipart/form-data":
@@ -660,7 +666,7 @@ class _Handler(BaseHTTPRequestHandler):
                 compress=False,
             )
             return
-        # §3.4b: a file over 1 MB never rides as a part; the JSON still lists it.
+        # contract §6.6: a file over 1 MB never rides as a part; the JSON still lists it.
         parts = [part for part in answer.parts if len(part.data) <= MAX_PART_BYTES]
         broken = self.server.state.broken
         if parts and broken("6.2.answer-no-part-json"):
@@ -805,18 +811,19 @@ def start(
     name is its roles joined with ``+`` (``"manager"`` for a manager-only token).
     ``max_changes``: the changes a project keeps for P3's ``since``; older is ``410 gone``.
     ``own_storage``: a folder the server keeps as an own ``filesystem`` storage besides ``api``
-    (§7.1); ``reaches``: the folders it mounts, so a declared ``filesystem`` storage inside one
-    is reached (§7.3); ``body_timeout``: the seconds a body may stall before ``408``.
-    ``calls``: the optional calls it offers (§6.1, ``offer.OPTIONAL``), the others answering
-    ``501``; None: every one, U1 only with ``users``. ``users``: the users U1 lists (§6.8),
-    each ``{"name", "display_name"}``; with U1 offered, a run's operator and a release's
-    ``released_by`` must be one of them. ``boards``: the boards its administrator registered,
-    ``{project_id: [{"serial", "part_number"?, "board_revision"?}]}``: given, ``/info`` says
-    ``boards_registered: true``, E4 lists them before any run and E1 refuses a run on any other
-    (``409 unknown_board``); None (the default), any serial run becomes a board (§3.3).
+    (contract §7.1); ``reaches``: the folders it mounts, so a declared ``filesystem`` storage inside
+    one is reached (contract §7.3); ``body_timeout``: the seconds a body may stall before ``408``.
+    ``calls``: the optional calls it offers (contract §6.1, ``offer.OPTIONAL``), the others
+    answering ``501``; None: every one, U1 only with ``users``. ``users``: the users U1 lists
+    (contract §6.8), each ``{"name", "display_name"}``; with U1 offered, a run's operator and a
+    release's ``released_by`` must be one of them. ``boards``: the boards its administrator
+    registered, ``{project_id: [{"serial", "part_number"?, "board_revision"?}]}``: given, ``/info``
+    says ``boards_registered: true``, E4 lists them before any run and E1 refuses a run on any other
+    (``409 unknown_board``); None (the default), any serial run becomes a board (contract §3.3).
     ``unnamed_refused``: with U1, a run or a release naming nobody is refused ``409
-    unknown_operator`` (§6.8, the server's choice); taken by default. ``report_pages`` False:
-    a report is kept as its record alone, without its page (§5.10, the server's choice).
+    unknown_operator`` (contract §6.8, the server's choice); taken by default. ``report_pages``
+    False: a report is kept as its record alone, without its page (contract §5.10, the server's
+    choice).
     """
     state = State(
         Path(tmp_path),

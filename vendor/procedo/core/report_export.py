@@ -417,7 +417,7 @@ def _section(name, path, depth, names, count, ungrouped) -> dict[str, Any]:
     }
 
 
-def _fill_sections(
+def fill_sections(
     sections: list[dict[str, Any]], by_name: dict[str, dict], sort_key=None
 ) -> list[dict]:
     """Give each section its ``tests`` (the entries of its ``names``, optionally sorted), renumber
@@ -529,7 +529,7 @@ def build_template_context(
     sections = group_sections(names, project_root)
     by_name = dict(zip(names, tests, strict=True))
     alpha = (lambda t: t["id"].casefold()) if alphabetical_order(sidecar) else None
-    tests = _fill_sections(sections, by_name, alpha)
+    tests = fill_sections(sections, by_name, alpha)
 
     # Document-level metadata, schema-driven (single source: report_schema).
     # The execution payload (regenerated from the procedures) layers on top.
@@ -666,7 +666,7 @@ def build_markdown_context(
             }
         )
     sections = group_sections([p.name for p in procedures], project_root)
-    tests = _fill_sections(sections, {p.name: t for p, t in zip(procedures, tests, strict=True)})
+    tests = fill_sections(sections, {p.name: t for p, t in zip(procedures, tests, strict=True)})
     return {"tests": tests, "sections": sections, "steps_as_sentences": wording is not None}
 
 
@@ -679,15 +679,27 @@ def render_word(
     template_path: Path,
     context: dict,
     output_path: Path,
+    undefined: type | None = None,
 ) -> None:
-    """Render *template_path* with *context* and save to *output_path*."""
+    """Render *template_path* with *context* and save to *output_path* (*undefined*: as
+    :func:`render_docx` takes it)."""
     from docxtpl import DocxTemplate
 
     doc = DocxTemplate(str(template_path))
-    doc.render(context, autoescape=True)
+    render_docx(doc, context, undefined)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output_path))
     log.info("Word document saved to %s", output_path)
+
+
+def render_docx(doc, context: dict, undefined: type | None = None) -> None:
+    """Render the ``DocxTemplate`` *doc* with *context*, every value escaped: the one render of a
+    Word export. *undefined*: what a name the context does not give is (Jinja's ``Undefined``,
+    which writes nothing; ``procedo-kit`` notes each one, :mod:`template_check`)."""
+    import jinja2
+
+    env = jinja2.Environment(autoescape=True, undefined=undefined or jinja2.Undefined)
+    doc.render(context, env, autoescape=True)
 
 
 def markdown_cell(value: Any) -> str:
@@ -696,9 +708,12 @@ def markdown_cell(value: Any) -> str:
     return str(value).replace("|", "\\|").replace("\r\n", "\n").replace("\n", "<br>")
 
 
-def render_markdown_text(template_path: Path, context: dict, data: bytes | None = None) -> str:
+def render_markdown_text(
+    template_path: Path, context: dict, data: bytes | None = None, undefined: type | None = None
+) -> str:
     """Render the Jinja2 text template at *template_path* with *context* (*data*: its bytes,
-    read already: the export window's preview read them).
+    read already: the export window's preview read them; *undefined*: as :func:`render_docx`
+    takes it).
 
     Plain-text pipeline for ``kind: "markdown"`` export packages: no
     autoescaping, the template's trailing newline kept."""
@@ -706,17 +721,23 @@ def render_markdown_text(template_path: Path, context: dict, data: bytes | None 
 
     raw = template_path.read_bytes() if data is None else data
     text = io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8").read()  # as read_text gives it
-    env = jinja2.Environment(keep_trailing_newline=True, autoescape=False)
+    env = jinja2.Environment(
+        keep_trailing_newline=True, autoescape=False, undefined=undefined or jinja2.Undefined
+    )
     env.filters["cell"] = markdown_cell
     return env.from_string(text).render(context)
 
 
 def render_markdown(
-    template_path: Path, context: dict, output_path: Path, data: bytes | None = None
+    template_path: Path,
+    context: dict,
+    output_path: Path,
+    data: bytes | None = None,
+    undefined: type | None = None,
 ) -> None:
     """:func:`render_markdown_text` saved to *output_path* with ``Path.write_text``
     (UTF-8 and platform newline translation): the bytes the golden pins."""
-    text = render_markdown_text(template_path, context, data)
+    text = render_markdown_text(template_path, context, data, undefined)
     with contextlib.suppress(FileExistsError):  # no look first: the export's place looked at it
         output_path.parent.mkdir(parents=True)
     output_path.write_text(text, encoding="utf-8")
@@ -748,7 +769,7 @@ def render_report(
         odb=odb,
         wording=wording,
     )
-    doc.render(context, autoescape=True)
+    render_docx(doc, context)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output_path))
     log.info("Word report saved to %s", output_path)

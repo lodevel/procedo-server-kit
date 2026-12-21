@@ -1,7 +1,7 @@
 """A test's id: read from its ``test.json`` alone, and the two rules every project keeps.
 
 Every test has a hidden ``test_id``, a lower-case UUID, kept in ``tests/<test>/test.json``
-beside ``"active"`` (data_format.md §4.3). The server reads it there and nowhere else, as it
+beside ``"active"`` (contract §5.3). The server reads it there and nowhere else, as it
 reads the test's ``format`` from the same file. Two rules hold of every project it keeps:
 
 - a test folder holding any file holds a ``test.json`` that is a JSON object (a byte-order
@@ -89,12 +89,12 @@ def id_problem(files: dict[str, StoredFile], touched: Iterable[str] | None = Non
             return (
                 f"tests/{tests[key]}/ has no test.json holding its test_id, a lower-case "
                 "UUID: a test's test.json comes before its other files and goes after them "
-                "(data_format.md §4.3)."
+                "(contract §5.3)."
             )
         for other, other_id in ids.items():
             if other != key and other_id == test_id:
                 return (
                     f"tests/{tests[key]}/ and tests/{tests[other]}/ hold one test_id, "
-                    f"{test_id}: each test has its own (data_format.md §4.3)."
+                    f"{test_id}: each test has its own (contract §5.3)."
                 )
     return None

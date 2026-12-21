@@ -3,8 +3,8 @@
 Each request runs whole under ``State.lock`` and checks everything before it changes
 anything, so a request either all happens or none of it does. Only bytes live on disk
 (``blobs.BlobStore``): the ``api`` storage's, and those of the other storages the server
-reaches: an own ``filesystem`` storage its administrator set (§7.1, ``own_storage``), and a
-declared one whose folder lies in a folder it mounts (§7.3, ``reaches``).
+reaches: an own ``filesystem`` storage its administrator set (contract §7.1, ``own_storage``), and a
+declared one whose folder lies in a folder it mounts (contract §7.3, ``reaches``).
 """
 
 from __future__ import annotations
@@ -23,10 +23,10 @@ from .validate import name_key, nfc
 
 API_STORE_ID = 1
 OWN_STORE_ID = 2  # the own ``filesystem`` storage, when the administrator set one
-MARKER = "procedo-attachments.json"  # a storage's marker (§7.2)
+MARKER = "procedo-attachments.json"  # a storage's marker (contract §7.2)
 KNOWN_ROLES = ("bench", "publisher", "importer", "manager", "reader")
 
-# A board is (part number key, revision key, serial key); None is "none" (§4.11).
+# A board is (part number key, revision key, serial key); None is "none" (contract §5.11).
 BoardKey = tuple
 
 
@@ -40,11 +40,11 @@ class User:
 class StoredRun:
     run_id: str
     obj: dict  # the Run as sent, less the answer fields and `import`
-    raw_sha: str  # sha256 of the JSON's bytes: a replay is the same bytes (§6.1)
+    raw_sha: str  # sha256 of the JSON's bytes: a replay is the same bytes (contract §6.4)
     pushed_at: str
     board_key: BoardKey
-    test_id: str  # the test it is filed under (§4.5)
-    deleted: dict | None = None  # the deleted_* fields (§4.5)
+    test_id: str  # the test it is filed under (contract §5.5)
+    deleted: dict | None = None  # the deleted_* fields (contract §5.5)
     entries: list[dict] = field(default_factory=list)  # the annotation's entries, as received
 
 
@@ -79,7 +79,7 @@ class ArtifactSlot:
 
 @dataclass
 class StoredFile:
-    """One project file (§4.1): its path as first spelled, in NFC, and its File."""
+    """One project file (contract §5.1): its path as first spelled, in NFC, and its File."""
 
     path: str
     obj: dict  # version, size, mtime, then text or store_id; unknown fields kept
@@ -96,7 +96,7 @@ class Project:
     artifacts: dict[tuple[str, BoardKey, str], ArtifactSlot] = field(default_factory=dict)
     purged: set[str] = field(default_factory=set)  # run_ids purged: a push of one is refused
     # Its files (P1-P11). A project P11 never created is known by its evidence only: its
-    # files live elsewhere, and P2-P10 answer 404 for it (data_format.md §5.1).
+    # files live elsewhere, and P2-P10 answer 404 for it (contract §6.3).
     held: bool = False
     path: str | None = None  # the server's folder name for it (P1)
     created_by: str | None = None
@@ -160,17 +160,20 @@ class State:
         report_pages: bool = True,
     ) -> None:
         self.lock = threading.RLock()
-        #: False: a report is kept as its record alone, its page dropped (§5.10, its choice).
+        #: False: a report is kept as its record alone, its page dropped (contract §5.10, its
+        #: choice).
         self.report_pages = report_pages
         self.users = parse_tokens(tokens)
-        # The server's users U1 lists (§6.8), and the optional calls it offers (§6.1).
+        # The server's users U1 lists (contract §6.8), and the optional calls it offers (contract
+        # §6.1).
         self.people = offer.check_users(people)
         self.calls = offer.chosen(calls, self.people)
-        #: With U1, a run or a release naming nobody is refused (§6.8: the server's choice).
+        #: With U1, a run or a release naming nobody is refused (contract §6.8: the server's
+        #: choice).
         self.unnamed_refused = unnamed_refused
         self.blobs = BlobStore(root / "api_storage")
         self.max_upload_bytes = max_upload_bytes  # a JSON request, its parts included
-        self.max_file_bytes = max_file_bytes  # one large file sent alone (B1, §3.4b)
+        self.max_file_bytes = max_file_bytes  # one large file sent alone (B1, contract §6.6)
         self.retention_days = retention_days
         self.instance_id = instance_id or str(uuid.uuid4())
         self.token_prefix = self.instance_id.replace("-", "")[:8]
@@ -192,15 +195,15 @@ class State:
         # the blobs of every storage but ``api`` this server reaches, by store_id
         self.reached: dict[int, BlobStore] = {}
         self.reaches = tuple(Path(folder).resolve() for folder in reaches)
-        self.body_timeout = body_timeout  # a body stalled this long is ``408`` (§4.3)
+        self.body_timeout = body_timeout  # a body stalled this long is ``408`` (contract §4.3)
         if own_storage is not None:
             self._add_own_storage(Path(own_storage))
         # declared storage -> project_id -> sha256 hex nothing in that project references (S3)
         self.to_delete: dict[int, dict[str, set[str]]] = {}
         self.benches: dict[str, dict] = {}
         self.clock = lambda: datetime.now(timezone.utc)
-        # §3.3 boards_registered: the boards its administrator registered, by project; a run on
-        # any other is refused (E1). None: any serial run becomes a board.
+        # contract §3.3 boards_registered: the boards its administrator registered, by project; a
+        # run on any other is refused (E1). None: any serial run becomes a board.
         self.registered = boards is not None
         #: The boards registered, by project (an import's new board joins them): E4 lists
         #: exactly these (``registration``).
@@ -218,8 +221,8 @@ class State:
                 kept.setdefault(project_id, set()).add(made.key)
 
     def _add_own_storage(self, root: Path) -> None:
-        """An own ``filesystem`` storage (§7.1): marked for this server (§7.2), reached, never
-        active, its references checked and its unreferenced blobs reclaimed."""
+        """An own ``filesystem`` storage (contract §7.1): marked for this server (contract §7.2),
+        reached, never active, its references checked and its unreferenced blobs reclaimed."""
         self.reached[OWN_STORE_ID] = BlobStore(root)
         marker = {"schema_version": 1, "instance_id": self.instance_id}
         (root / MARKER).write_text(json.dumps(marker), encoding="utf-8")
@@ -294,7 +297,8 @@ class State:
             self.benches[machine_id] = bench
         bench["last_seen"] = now
         if label and not (self.broken("5.14.label") and "label" in bench):
-            bench["label"] = label  # the latest station named; none named leaves it (§5.14)
+            # the latest station named; none named leaves it (contract §5.14)
+            bench["label"] = label
 
     def storage_of(self, store_id: int) -> dict | None:
         return self.storages.get(store_id)

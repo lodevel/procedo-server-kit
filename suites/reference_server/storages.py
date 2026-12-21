@@ -1,13 +1,13 @@
-"""Where the bytes are (data_format.md §3): S1–S4, and the check every write makes (§3.5).
+"""Where the bytes are (contract §6.2): S1–S4, and the check every write makes (contract §3.5).
 
 The server has one storage of its own, ``api`` (store 1), whose bytes travel as parts, and,
-when its administrator set one, an own ``filesystem`` storage (store 2, §7.1) the app writes to
-itself: references into it are checked, and what nothing references there any more is
+when its administrator set one, an own ``filesystem`` storage (store 2, contract §7.1) the app
+writes to itself: references into it are checked, and what nothing references there any more is
 reclaimed. A storage the app declares (S2) is reached only when its folder lies in a folder
 this server mounts (``State.reaches``): then references into it are checked; else they are
 assumed to hold. Either way the server never deletes in it: what nothing in a project
 references any more there is listed, by project, for the app to delete (S3), in the set-aside
-steps of §6.7 (S4) that never lose a blob a push referenced.
+steps of contract §7.3 (S4) that never lose a blob a push referenced.
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ def check_refs(
     """Every reference ``(sha256 hex, size, store_id)`` must point at bytes that are there.
 
     For the ``api`` storage, a part of this request, or a blob this project already holds whole
-    (one uploaded alone for it, §3.4b, included); for another storage this server reaches, a
+    (one uploaded alone for it, contract §6.6, included); for another storage this server reaches, a
     blob there whole; a storage it does not reach is assumed to hold.
     Returns the parts to keep with the project (``store_parts``). Raises ``409
     missing_files`` (nothing written) or ``400 bad_request`` for an unknown ``store_id``.
@@ -70,7 +70,7 @@ def check_refs(
             if sha not in to_write:
                 to_write.append(sha)
         elif state.blobs.check(project_id, sha, size) is None:
-            continue  # this project holds it (sent before, or alone first: §3.4b)
+            continue  # this project holds it (sent before, or alone first: contract §6.6)
         elif _held_by_fault(state, project_id, sha, noun):
             continue
         else:
@@ -88,7 +88,7 @@ def check_refs(
 
 
 def _absent_in_reached(state: State, storage: dict, project_id: str, sha: str, size: int) -> bool:
-    """A blob a storage this server reaches lacks (or holds damaged), §7.1 and §6.2."""
+    """A blob a storage this server reaches lacks (or holds damaged), contract §7.1 and §6.2."""
     reached = state.reached.get(storage["store_id"])
     if reached is None:
         return False  # not reached: assumed to hold
@@ -116,7 +116,8 @@ def store_parts(state: State, project_id: str, shas: list[str], parts: dict[str,
 
 
 def referenced_again(state: State, project_id: str, refs: list[tuple[str, int, int]]) -> None:
-    """A blob a write references is no longer one to delete (§6.7): S4 then answers ``keep``."""
+    """A blob a write references is no longer one to delete (contract §7.3): S4 then answers
+    ``keep``."""
     for sha, _size, store_id in refs:
         state.to_delete.get(store_id, {}).get(project_id, set()).discard(sha)
 
@@ -128,7 +129,8 @@ def _file_ref(found: set[tuple[int, str]], obj: dict | None) -> None:
 
 def project_refs(project: Project) -> set[tuple[int, str]]:
     """Every ``(store_id, sha256)`` the project references: its runs, its artifacts, its files,
-    its bundle and its releases' documents (§3.2: a blob counts only for its own project)."""
+    its bundle and its releases' documents (contract §6.2: a blob counts only for its own
+    project)."""
     found = set()
     for run in project.runs.values():
         for item in run.obj["files"]:
@@ -150,9 +152,9 @@ def project_refs(project: Project) -> set[tuple[int, str]]:
 
 def reclaim(state: State, project: Project, before: set[tuple[int, str]]) -> dict[str, list[str]]:
     """What the project referenced ``before`` and no longer does: the server's own blobs are
-    removed (``api`` and an own storage, §7.1), a declared storage's are listed for the app to
-    delete (S3) and never deleted there (§7.3). Returns those, by ``store_id`` as a decimal
-    string."""
+    removed (``api`` and an own storage, contract §7.1), a declared storage's are listed for the app
+    to delete (S3) and never deleted there (contract §7.3). Returns those, by ``store_id`` as a
+    decimal string."""
     freed: dict[str, list[str]] = {}
     for store_id, sha in sorted(before - project_refs(project)):
         if store_id == API_STORE_ID:

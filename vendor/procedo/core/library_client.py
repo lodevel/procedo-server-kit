@@ -275,6 +275,36 @@ def load_template(kind: str, folder: Path, source: str, schema: bytes | None = N
     return export_packages.load_export_package(folder, source, schema)
 
 
+#: What the Report card and the Exports card of *Reports and exports* accept, as their
+#: **Add…** says it of a valid folder of another kind (:func:`wrong_kind`), and ``procedo-kit``.
+REPORT_CARD = (
+    'This card accepts HTML report templates (kind "html") and report tools (kind "tool").'
+)
+EXPORTS_CARD = 'This pane accepts document export packages (kind "docx" or "markdown").'
+
+
+def read_folder(kinds: tuple[str, ...], folder: Path, source: str) -> tuple[Template, bytes, str]:
+    """The template of one of the library *kinds* in *folder*, checked as **Add…** on the
+    *Reports and exports* page checks it before copying it (*source*: :func:`load_template`'s):
+    with its ``schema.json``'s bytes and its library kind (its ``kind`` says which of *kinds*).
+    Raises ``OSError`` or ``ValueError`` saying why it is none (:func:`not_valid`)."""
+    schema = (folder / "schema.json").read_bytes()
+    kind = kind_of(kinds, schema)
+    return load_template(kind, folder, source, schema), schema, kind
+
+
+def not_valid(noun: str, exc: Exception) -> str:
+    """What **Add…** says of a folder :func:`read_folder` refused (*noun*: ``report``,
+    ``export``)."""
+    return f"The folder is not a valid {noun} package:\n{exc}"
+
+
+def wrong_kind(accepts: str, kind: str) -> str:
+    """What **Add…** says of a valid package of *kind* its card does not take (*accepts*:
+    :data:`REPORT_CARD`, :data:`EXPORTS_CARD`)."""
+    return f"{accepts}\nThis folder holds a {kind!r} package."
+
+
 def kind_of(kinds: tuple[str, ...], schema: bytes) -> str:
     """Which of the library *kinds* a template folder holds, by the ``kind`` of its
     ``schema.json`` (*schema*: its bytes): the first when it names none of them, so that loading

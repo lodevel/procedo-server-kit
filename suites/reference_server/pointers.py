@@ -1,4 +1,4 @@
-"""Which run is current, per board and test id (data_format.md §4.13, §6.4, §6.7).
+"""Which run is current, per board and test id (contract §5.13, §6.4, §6.4).
 
 A board has one mark per ``test_id``, never per name: an old and a new test of one name
 each keep theirs. The pointer rule: a complete run becomes current when its ``test_id`` has
@@ -47,7 +47,7 @@ def apply_pointer_rule(
 
     The pointer's ``machine_id`` is the bench that moved it: the run's own on a push, the
     manager's on a restore. *tie_to_greater*: an import on a server without E6, where runs come
-    in any order: a tie goes to the greater ``run_id`` (§6.7).
+    in any order: a tie goes to the greater ``run_id`` (contract §5.13).
     """
     if not run.obj["complete"]:
         return None
@@ -75,7 +75,7 @@ NOT_MOVED = object()  # hand_over's answer when the run was not current: no `poi
 
 
 def hand_over(state: State, project: Project, run: StoredRun, machine_id: str) -> object:
-    """Deleting or purging the current run hands the pointer on (§4.13, §6.7).
+    """Deleting or purging the current run hands the pointer on (contract §5.13, §6.4).
 
     To the newest remaining complete run not deleted (the latest ``ended``, then the greatest
     ``run_id``); none remaining, the test has no pointer on that board any more. Returns the new
@@ -171,7 +171,7 @@ def set_current(call: Call) -> Answer:
             raise bad_request("Only a complete run can be current.")
     state.seen_bench(machine_id)
 
-    if importing:  # §6.4, §6.10: exactly as the source had it, replaces not checked
+    if importing:  # contract §6.4, §6.7: exactly as the source had it, replaces not checked
         project = state.ensure_project(call.params["project_id"], None)
         new = {"test_id": test_id, "run_id": target}
         if run is not None and (ended is None or state.broken("import.E6-as-sent")):
@@ -184,9 +184,10 @@ def set_current(call: Call) -> Answer:
 
     pointer = project.pointers.get(key) if project else None
     stale_clear = replaces is not None and state.broken("E6.clear-no-pointer")
-    if pointer is None and target is None and not stale_clear:  # satisfied: a replay (§6.4)
+    if pointer is None and target is None and not stale_clear:
+        # satisfied: a replay (contract §6.4)
         return Answer({"status": "saved", "pointer": {"test_id": test_id, "run_id": None}})
-    # A request the pointer already satisfies is a replay: saved, nothing written (§6.4).
+    # A request the pointer already satisfies is a replay: saved, nothing written (contract §6.4).
     replay = pointer is not None and pointer.get("run_id") == target
     if replay and not state.broken("E6.replay"):
         return Answer({"status": "saved", "pointer": copy.deepcopy(pointer)})

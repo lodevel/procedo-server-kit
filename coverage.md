@@ -52,8 +52,8 @@ contract fails the repository's tests until a kit case claims it or the gap tabl
 
 | | Rules |
 |---|---|
-| Normative rules | **384** |
-| COVERED | **369** |
+| Normative rules | **385** |
+| COVERED | **370** |
 | GAP | **0** |
 | HAND | **14** |
 | UNTESTABLE | **1** |
@@ -61,7 +61,7 @@ contract fails the repository's tests until a kit case claims it or the gap tabl
 
 By section (COVERED / all):
 
-- 2. Conventions: 36/36
+- 2. Conventions: 37/37
 - 3. Address, headers, discovery, authentication, transport: 32/38
 - 4. Errors: 14/19
 - 5. The objects: 79/79
@@ -116,6 +116,7 @@ By section (COVERED / all):
 | [`2.13.token-first`](procedo_server_contract.md#rule-2.13.token-first) | 2.13, 3.4 | A request without a valid token is `401`, whatever else is wrong with it (an undefined query parameter included). | COVERED | `conv::test_a_request_without_a_valid_token_is_401_whatever_else_is_wrong` |
 | [`2.13.parameters-before-item`](procedo_server_contract.md#rule-2.13.parameters-before-item) | 2.13, 2.11 | An undefined query parameter is `400` even when the path names nothing the server holds. | COVERED | `conv::test_an_undefined_parameter_is_400_even_where_the_path_names_nothing_held` |
 | [`2.13.role-before-item`](procedo_server_contract.md#rule-2.13.role-before-item) | 2.13, 3.5 | A login whose roles do not allow the call is `403`, even when what it names does not exist. | COVERED | `conv::test_a_login_the_call_is_not_for_is_403_even_where_nothing_named_is_held` |
+| [`2.10.file-and-folder`](procedo_server_contract.md#rule-2.10.file-and-folder) | 2.10, P9, P11 | Two paths one by case folding, or a path that is a file and a folder at once: P11 `400`; a P9 write or move making a path a file and a folder, `refused`, kind `invalid`. | COVERED | `pr-raw::test_a_path_both_a_file_and_a_folder_or_named_twice_by_case_is_refused` |
 
 ### 3. Address, headers, discovery, authentication, transport
 
@@ -326,7 +327,7 @@ By section (COVERED / all):
 | [`P9.shapes`](procedo_server_contract.md#rule-P9.shapes) | P9 | Write text, write a stored file, delete, move a folder, a new bundle. | COVERED | `pr-raw::test_releases_are_numbered_per_id_named_now_and_kept_through_a_rename_or_a_delete`, `pr:a_rename_keeps_its_releases` |
 | [`P9.results`](procedo_server_contract.md#rule-P9.results) | P9 | One result per change, in order; `saved` with the new `version`. | COVERED | `pr:a_change_leaving_a_test_without_a_valid_test_id_is_refused_alone`, `pr:changes_since_a_token_bring_what_moved_and_nothing_else` |
 | [`P9.changed`](procedo_server_contract.md#rule-P9.changed) | P9 | `changed`: nothing written for the path, `current` what the server holds (absent when none); the other changes apply. | COVERED | `pr-raw::test_a_write_over_a_file_the_server_does_not_hold_is_changed_without_current` |
-| [`P9.replay`](procedo_server_contract.md#rule-P9.replay) | P9 | A replay of a change already satisfied is `saved`, writes nothing, whatever `replaces` says. | COVERED | `pr-raw::test_a_move_already_made_is_a_replay_writing_nothing` |
+| [`P9.replay`](procedo_server_contract.md#rule-P9.replay) | P9 | A replay of a change already satisfied is `saved`, writes nothing, whatever `replaces` says. | COVERED | `pr-raw::test_a_case_only_move_already_made_is_a_replay_writing_nothing`, `pr-raw::test_a_move_already_made_is_a_replay_writing_nothing` |
 | [`P9.replay-no-token`](procedo_server_contract.md#rule-P9.replay-no-token) | P9, P3 | A request sent again whose every change is satisfied moves no token: its answer's token is the one held before, and P3 from it brings nothing. | COVERED | `pr-raw::test_a_request_sent_again_moves_no_token_and_p3_brings_nothing` |
 | [`P9.malformed-400`](procedo_server_contract.md#rule-P9.malformed-400) | P9 | A malformed change (bad path, wrong form, part over 1 MiB) refuses the whole request, `400`. | COVERED | `pr-raw::test_a_malformed_change_refuses_the_whole_request` |
 | [`P9.missing-files-409`](procedo_server_contract.md#rule-P9.missing-files-409) | P9 | A change whose bytes are not where it says: `409 missing_files` for the whole request. | COVERED | `pr-raw::test_a_reference_to_bytes_not_there_is_409_missing_files_and_nothing_written` |
@@ -356,12 +357,12 @@ By section (COVERED / all):
 | [`E10.unknown-board`](procedo_server_contract.md#rule-E10.unknown-board) | 3.3, E10 | On a server registering its boards, a bench's report or draft on a board that is not registered: `409 unknown_board`, nothing written. | COVERED | `calls::test_a_server_registering_its_boards_lists_them_before_any_run_and_refuses_others` |
 | [`E15.unknown-board`](procedo_server_contract.md#rule-E15.unknown-board) | 3.3, E15 | On a server registering its boards, a bench's entry on a board that is not registered: `409 unknown_board`, nothing written. | COVERED | `calls::test_a_server_registering_its_boards_lists_them_before_any_run_and_refuses_others` |
 | [`E1.unknown-board-exempt`](procedo_server_contract.md#rule-E1.unknown-board-exempt) | E1, 3.3 | With `boards_registered: true`, an imported run is not refused for its board, and its new board becomes registered; a replay of a run or a report already stored is not refused for its board either. | COVERED | `calls::test_a_server_registering_its_boards_takes_an_import_and_a_replay_on_any_board` |
+| [`E1.purged-409`](procedo_server_contract.md#rule-E1.purged-409) | E1, E13 | A purged `run_id`: `409 deleted`. | COVERED | `ev:a_deleted_run_stays_deleted_and_a_purged_one_never_comes_back` |
+| [`E1.push`](procedo_server_contract.md#rule-E1.push) | E1 | A run is stored and reads back. | COVERED | `ev:runs_complete_and_incomplete_read_back_with_their_files` |
+| [`E1.run-conflict`](procedo_server_contract.md#rule-E1.run-conflict) | E1 | Other JSON under a held `run_id`: `409 run_conflict`, kind `corrupt`. | COVERED | `ev-raw::test_other_json_under_a_held_run_id_is_a_conflict` |
+| [`E1.replay`](procedo_server_contract.md#rule-E1.replay) | E1 | The same JSON again is `already`; a deleted run stays deleted. | COVERED | `conv::test_a_replay_is_the_same_json_whatever_its_encoding`, `ev:a_deleted_run_stays_deleted_and_a_purged_one_never_comes_back` |
 | [`E1.creates-project-board`](procedo_server_contract.md#rule-E1.creates-project-board) | E1 | A push creates the project and the board when new. | COVERED | `ev:runs_complete_and_incomplete_read_back_with_their_files` |
 | [`E1.project-name`](procedo_server_contract.md#rule-E1.project-name) | E1 | `project_name` names a project the push creates. | UNTESTABLE | No call answers the name of a project known only by its evidence: P1 leaves it out, P2 answers 404 (6.1), and the evidence calls name the project by its project_id. |
-| [`E1.push`](procedo_server_contract.md#rule-E1.push) | E1 | A run is stored and reads back. | COVERED | `ev:runs_complete_and_incomplete_read_back_with_their_files` |
-| [`E1.replay`](procedo_server_contract.md#rule-E1.replay) | E1 | The same JSON again is `already`; a deleted run stays deleted. | COVERED | `conv::test_a_replay_is_the_same_json_whatever_its_encoding`, `ev:a_deleted_run_stays_deleted_and_a_purged_one_never_comes_back` |
-| [`E1.run-conflict`](procedo_server_contract.md#rule-E1.run-conflict) | E1 | Other JSON under a held `run_id`: `409 run_conflict`, kind `corrupt`. | COVERED | `ev-raw::test_other_json_under_a_held_run_id_is_a_conflict` |
-| [`E1.purged-409`](procedo_server_contract.md#rule-E1.purged-409) | E1, E13 | A purged `run_id`: `409 deleted`. | COVERED | `ev:a_deleted_run_stays_deleted_and_a_purged_one_never_comes_back` |
 | [`E1.project-id-match`](procedo_server_contract.md#rule-E1.project-id-match) | E1, 5.5 | A body `project_id` must equal the path's. | COVERED | `ev-raw::test_a_run_naming_another_project_is_refused` |
 | [`E1.answer`](procedo_server_contract.md#rule-E1.answer) | E1 | `status`, the board in its stored spelling, `test_id`, `current`, `pushed_at`. | COVERED | `ev-raw::test_the_push_answer_names_the_board_as_first_stored_and_whether_the_run_is_current` |
 | [`E2.filters`](procedo_server_contract.md#rule-E2.filters) | E2 | `serial`, `operator`, `machine_id`, `firmware_version`, `test_id`, `test`, `part_number`, `board_revision`, `lot`, `field`/`field_value`, `verdict`, `test_version`, `definition_sha256`, `draft`, `from`/`to`, `measurement`/`value_min`/`value_max`, `deleted` include/exclude; each compared as stated. | COVERED | `ev-raw::test_e2_each_filter_finds_exactly_its_runs_newest_first` |
@@ -451,7 +452,7 @@ By section (COVERED / all):
 | [`L2.read-twin`](procedo_server_contract.md#rule-L2.read-twin) | L2 | `POST …/{version}/read` answers as the GET, for every kind. | COVERED | `pr-raw::test_every_kind_of_the_library_is_published_listed_and_read` |
 | [`L3.publish`](procedo_server_contract.md#rule-L3.publish) | L3 | Publish one version, its archive alone first when over 1 MiB (owner `library`). | COVERED | `lib:a_version_published_downloads_byte_for_byte_on_another_pc` |
 | [`S1.storages`](procedo_server_contract.md#rule-S1.storages) | S1 | `{instance_id, storages}`; the client finds the active storage there. | COVERED | `pr-raw::test_s1_names_this_server_and_its_storages_without_a_secret` |
-| [`B1.upload`](procedo_server_contract.md#rule-B1.upload) | B1 | Upload one file; `saved` with its version and size. | COVERED | `pr:a_project_created_reads_back_byte_for_byte` |
+| [`B1.upload`](procedo_server_contract.md#rule-B1.upload) | B1 | Upload one file; `saved` with its version and size. | COVERED | `ev:files_over_one_mib_read_back_whole`, `pr:a_project_created_reads_back_byte_for_byte` |
 | [`B1.content-type-400`](procedo_server_contract.md#rule-B1.content-type-400) | B1 | Another `Content-Type` than octet-stream: `400`. | COVERED | `pr-raw::test_b1_and_b2_refuse_what_is_not_one_file_in_the_api_storage` |
 | [`B1.owner-before-project`](procedo_server_contract.md#rule-B1.owner-before-project) | B1 | B1 for a `project_id` the server holds nothing for is `saved`; the JSON that follows (P11, E1) finds the bytes held, B2 reads them. | COVERED | `pr-raw::test_b1_takes_a_file_for_a_project_not_held_yet_and_the_json_after_finds_it` |
 | [`B1.bare-sha-400`](procedo_server_contract.md#rule-B1.bare-sha-400) | B1, B2 | A `sha256:` prefix in the path: `400`. | COVERED | `pr-raw::test_b1_and_b2_refuse_what_is_not_one_file_in_the_api_storage` |
@@ -461,7 +462,7 @@ By section (COVERED / all):
 | [`B1.digest-422`](procedo_server_contract.md#rule-B1.digest-422) | B1 | A body whose hash is not the path's: `422 digest_mismatch`. | COVERED | `pr-raw::test_b1_and_b2_refuse_what_is_not_one_file_in_the_api_storage` |
 | [`B1.kept-24h`](procedo_server_contract.md#rule-B1.kept-24h) | B1 | An upload nothing references is kept at least 24 hours. | HAND | Needs a day (README hand check 11). |
 | [`B1.already`](procedo_server_contract.md#rule-B1.already) | B1 | `already` when the owner holds the bytes whole; a damaged copy is replaced. | COVERED | `pr-raw::test_a_damaged_blob_is_missing_and_the_bytes_sent_again_replace_it`, `pr-raw::test_b1_saves_bytes_once_then_answers_already` |
-| [`B2.download`](procedo_server_contract.md#rule-B2.download) | B2 | The bytes, `application/octet-stream`. | COVERED | `lib:a_version_published_downloads_byte_for_byte_on_another_pc`, `pr:a_project_created_reads_back_byte_for_byte` |
+| [`B2.download`](procedo_server_contract.md#rule-B2.download) | B2 | The bytes, `application/octet-stream`. | COVERED | `ev:files_over_one_mib_read_back_whole`, `lib:a_version_published_downloads_byte_for_byte_on_another_pc`, `pr:a_project_created_reads_back_byte_for_byte` |
 | [`B2.range`](procedo_server_contract.md#rule-B2.range) | B2, 3.6 | `Accept-Ranges: bytes`; one range `206` with `Content-Range`; past the end `416` with `bytes */<size>`; several ranges or one not read: `200`. | COVERED | `pr-raw::test_b2_answers_one_range_206_and_past_the_end_416` |
 | [`B2.owner-404`](procedo_server_contract.md#rule-B2.owner-404) | B2 | Bytes the owner does not hold (another project's included): `404`. | COVERED | `pr-raw::test_bytes_one_project_holds_are_missing_for_another` |
 | [`B2.any-size`](procedo_server_contract.md#rule-B2.any-size) | B2 | B2 answers any file the owner holds, one of at most 1 MiB too. | COVERED | `pr-raw::test_b2_answers_a_file_of_at_most_one_mib_too` |

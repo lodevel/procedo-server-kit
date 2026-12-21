@@ -38,13 +38,13 @@ Contents:
 - S1 `GET /storages`: [6.6](#rule-S1.storages)
 - P1 `GET /projects`: [6.3](#rule-P1.light-with-path)
 - P2, P2b `GET /projects/{project}` · `POST …/read`: [6.3](#rule-P2.whole)
-- P7 `GET /projects/{project}/tests/{test}`: [6.3](#rule-P7.one-test)
+- P7 `GET /projects/{project}/tests/{test}` · `POST …/read`: [6.3](#rule-P7.one-test)
 - P9 `POST /projects/{project}/changes`: [6.3](#rule-P9.shapes)
 - P10 `POST /projects/{project}/releases/{test_id}`: [6.3](#rule-P10.only-named-files)
 - E1 `POST /projects/{project}/runs`: [6.4](#rule-E1.creates-project-board)
-- E3 `GET /projects/{project}/runs/{run_id}`: [6.4](#rule-E3.run)
+- E3 `GET /projects/{project}/runs/{run_id}` · `POST …/read`: [6.4](#rule-E3.run)
 - E4 `GET /projects/{project}/boards`: [6.4](#rule-E4.list)
-- E5 `GET /projects/{project}/boards/{serial}`: [6.4](#rule-E5.board)
+- E5 `GET /projects/{project}/boards/{serial}` · `POST …/read`: [6.4](#rule-E5.board)
 - E7 `POST /projects/{project}/runs/{run_id}/annotation`: [6.4](#rule-E7.statuses)
 - E8 `GET /projects/{project}/artifacts`: [6.4](#rule-E8.filters)
 - E9 `GET /projects/{project}/artifacts/{kind}/{name}`: [6.4](#rule-E9.generation)
@@ -74,6 +74,19 @@ what the app does without each.
 - purging on your own schedule too: [E13](#rule-E13.not-expired-kept);
 - a page size of your own: [E2 `limit`](#rule-E2.limit-cursor);
 - a body's `400` against a `404`: [2.13](#213-order-of-checks).
+
+**What today's app uses of the storages.** The app writes and reads files' bytes **only
+through the server itself** (a storage of backend `api`, 6.2, 6.6). When the storage S1 marks
+`active` is of another backend, the app sends nothing ("This server keeps new files in a … storage,
+which this app cannot write to yet: nothing was sent") and its writes wait in the outbox; a file
+referenced in such a storage is shown missing. The same stop holds for every write that may
+carry files: runs and reports, project changes (P9), a new project (P11), an imported release
+and a library publish (L3). The writes that carry no file still go: annotations, board entries,
+set current (E6), run and artifact deletes (E11–E13), test renames and a plain release (P10);
+a project file's delete travels in P9 and stops with it. The app never sends S2, S3
+or S4. So list one
+active `api` storage; section 7 and S2–S4 are the contract for storages the app will reach
+itself, checked by the kit, and nothing today's app needs.
 
 **Check it** with the conformance kit ([8.2](#82-run-the-procedo-server-conformance-kit-against-your-server)). To read
 the tests and runs the app sends, see `docs/reading_a_test.md` in the kit.
@@ -150,7 +163,7 @@ Everything below follows from these.
 |---|---|
 | Field names | `snake_case`, ASCII. |
 | <a id="rule-2.2.unknown-fields-kept"></a>Unknown fields | **Kept.** A server stores every field it does not know and returns it unchanged. <a id="rule-2.2.unknown-null-absent"></a>One sent as `null` is "not known", as any field's `null` in a request: it is not kept and reads back absent. Inside an unknown field's value, everything is kept as sent, `null` included. |
-| <a id="rule-2.2.no-null-in-answers"></a>Absent and `null` | In a request, an optional field may be absent or `null`: both mean "not known". An answer leaves out a field it has no value for, never sends `null`, except where `null` is itself a value: a pointer's `run_id`, an entry's `text`, `value` and `replaces`, a draft's `replaces`, a list's `cursor`, E5's `pointer` and E11's `pointer`. A store-then-read-back treats absent and `null` as the same. |
+| <a id="rule-2.2.no-null-in-answers"></a>Absent and `null` | In a request, an optional field may be absent or `null`: both mean "not known". An answer leaves out a field it has no value for, never sends `null`, except where `null` is itself a value: a pointer's `run_id`, an entry's `text`, `value` and `replaces`, a draft's `replaces`, a list's `cursor`, E5's `pointer`, E11's `pointer` and an error's `retry_after_s` (4.1). A store-then-read-back treats absent and `null` as the same. |
 | Empty string | `""` never means "not known". |
 | <a id="rule-2.2.answer-fields-ignored"></a>*answer* fields | Fields marked *answer* in the tables of section 5 are set by the server. When a client sends them, they are ignored (except in an import, 6.7). |
 
@@ -234,7 +247,7 @@ serial. A new revision is a new board, with no results of its own.
 | Versions | `version`, `replaces` (of a file), a part's name, an entry of `have`, `details.missing`: the same digest written `sha256:<hex>` (`^sha256:[0-9a-f]{64}$`). |
 | Numbers | JSON numbers. A value JSON cannot hold (NaN, infinity) is never written as a number (5.7). |
 | <a id="rule-2.8.own-fields-strings"></a>Project's own fields | The values of a run's `extra`, a report's `fields` and a board's `details` are strings (`{"Customer": "ACME"}`). Another type is refused: `400 bad_request`. |
-| <a id="rule-2.8.format-version-400"></a>`format_version` | An integer on every top-level object: Project, Test, Release, Run, Annotation, Artifact, Board, BoardResults, Bench, Storage, LibraryItem. It is `2` for Run, Artifact, Board and BoardResults, `1` for the others. Nested objects (File, Bundle, Draft, Phase, Measurement, RunFile, TestPointer, BoardEntry) carry the version of the object holding them. A new optional field does not change it. A value the object does not have: `400 bad_request` with `details: {"format_version": <sent>, "known": <highest taken for that object>}`. |
+| <a id="rule-2.8.format-version-400"></a>`format_version` | An integer on every top-level object: Project, Test, Release, Run, Annotation, Artifact, Board, BoardResults, Bench, Storage, LibraryItem. It is `2` for Run, Artifact, Board and BoardResults, `1` for the others. Nested objects (File, Bundle, Draft, Phase, Measurement, RunFile, TestPointer, BoardEntry) have no `format_version` field: they are of the version of the object holding them. A new optional field does not change it. A value the object does not have: `400 bad_request` with `details: {"format_version": <sent>, "known": <highest taken for that object>}`. |
 
 ### 2.9 Text documents and references
 
@@ -275,6 +288,18 @@ A project file's path is its `/` path in the project folder.
 <a id="rule-2.11.unknown-query-param"></a>A call **refuses** a query parameter it does not define. It never ignores one: `400
 unsupported_filter` on the two searches (E2, E8), `400 bad_request` on every other call.
 
+The app never sends a parameter twice, nor a value its call cannot read. The reference server
+answers both `400 bad_request` for the parameters a call reads, when it reads them (an unknown
+project, say, is answered `404` first); a server may do the same, the kit does not check it. For
+example: a `limit` that is not a positive integer, a
+`cursor` that is not one of this server's form, a `deleted` other than
+`exclude`, `include` or `only`, a `generations` other than `latest` or `all`, an `include` other
+than the one word its call takes, a `from` or `to` not in the time form of 2.7, a `value_min` or
+`value_max` that is no finite number, a `generation`, `test_version` or E2 `draft` (`true`,
+`false`) of the wrong form, a `field` without `field_value` or the reverse. An empty value means
+the parameter's default where it has one (`deleted`, `generations`), "none" for a board's names
+(2.6).
+
 ### 2.12 Compression
 
 - <a id="rule-2.12.gzip-json-body"></a>A plain JSON request body may come with `Content-Encoding: gzip` (the app compresses
@@ -303,8 +328,7 @@ in this order:
 4. **The call**: `405` / `501 unsupported` for a method or a call the server does not take (4.3),
    an optional call it does not list in `/info` included (6.1).
 5. <a id="rule-2.13.parameters-before-item"></a>**The request's form**: `400 bad_request` (`unsupported_filter` on E2 and E8) for a
-   malformed id in the path (2.5), a query parameter the call does not define (2.11) or
-   gives twice, E17's `test` missing or empty, a request `Content-Type` the call does not take,
+   malformed id in the path (2.5), a query parameter the call does not define (2.11), E17's `test` missing or empty, a request `Content-Type` the call does not take,
    a body that does not parse, a part over 1 MiB. An undefined query parameter is `400` even
    when the path names nothing the server holds.
 6. **An import not taken**: `501 unsupported` for an `"import": true` in the body of a call that
@@ -370,7 +394,7 @@ HTTP/1.1 200 OK   Date: Thu, 05 Nov 2026 12:00:00 GMT   X-Bench-Store: v1   X-Re
 
 | Field | Meaning | Level |
 |---|---|---|
-| `server` | The server's name, shown to the user. | MUST |
+| `server` | The server's name, shown to the user. Never `""`. | MUST |
 | <a id="rule-3.3.info-api-version-1"></a>`api_versions` | The major versions served, as strings. The app speaks `"1"` and refuses a server that does not list it. | MUST |
 | `server_time` | The server's clock, UTC, milliseconds. The app warns the user above 120 s of skew. | MUST |
 | `limits.max_upload_bytes` | The largest JSON request, its parts included (6.6). Integer ≥ 1. | MUST |
@@ -378,7 +402,7 @@ HTTP/1.1 200 OK   Date: Thu, 05 Nov 2026 12:00:00 GMT   X-Bench-Store: v1   X-Re
 | `limits.retention_days` | How long a deleted run or artifact is kept before a purge removes it, in days. 90 unless the server's administrator set another. Integer ≥ 1. | MUST |
 | <a id="rule-3.3.info-calls"></a>`calls` | The **optional** calls this server offers, by their ids in 6.1 (`"P3"`, `"E2"`, `"U1"`, …), and `"import"` when it takes imports (6.1, 6.7): each at most once, in any order, `[]` when it offers none. A core call is never listed: every server takes them all. An optional call not listed answers `501 unsupported` (6.1). | MUST |
 | <a id="rule-3.3.info-boards-registered"></a>`boards_registered` | Whether the server **registers its boards itself**. `false` (the usual case): any serial a bench runs becomes a board with its first run (E1). `true`: someone adds the boards on the server before they are tested. Each board of a project is then registered or not, and <a id="rule-E4.registered-listed"></a>E4 lists exactly the registered boards, no more, no less, one no run was pushed to yet included. A bench's write naming a board that is not registered is refused `409 unknown_board`, kind `invalid` (4.4), nothing written: <a id="rule-E1.unknown-board"></a>a run (E1), <a id="rule-E10.unknown-board"></a>a report or a draft (E10), <a id="rule-E15.unknown-board"></a>a board entry (E15); the outbox sets it aside. <a id="rule-3.3.listed-taken"></a>On a registered board none of them is ever refused so: a board E4 lists and a bench's write refuses `unknown_board` is a broken server. The app then lets a bench pick a board only from E4's list. <a id="rule-E1.unknown-board-exempt"></a>Not refused so: an imported run (`"import": true`, 6.7), <a id="rule-3.3.import-any-call"></a>and an imported report, draft or board entry alike (E10, E15), <a id="rule-3.3.import-registers"></a>whose board, when new, becomes registered (E4 lists it from then on, and a bench's write on it is taken), the one way a board is registered through these calls (a server not listing `import` registers its boards its own way only); a replay of a run or a report already stored. | MUST |
-| `user.name` | The login's name. | MUST |
+| `user.name` | The login's name. Never `""`. | MUST |
 | <a id="rule-3.3.info-roles"></a>`user.roles` | The login's roles, from `bench`, `publisher`, `importer`, `manager`, `reader` (3.5); `importer` only on a server listing `import` in `calls`. | MUST |
 | <a id="rule-3.3.info-token-expires"></a>`user.token_expires` | When the token stops working (time). The app warns within 14 days of it. | SHOULD |
 
@@ -398,7 +422,8 @@ an operator. Whether a write is allowed is still proved by the write itself.
 
 ### 3.4 Authentication
 
-**A per-user personal access token in `Authorization: Bearer <token>`, over TLS.** One scheme, no
+**A token per login in `Authorization: Bearer <token>`, over TLS** (a login per person, per bench
+or one per lab: 1). One scheme, no
 negotiation: not Basic, not mutual TLS as a client requirement, not a browser login flow (the app
 uploads unattended).
 
@@ -409,9 +434,11 @@ uploads unattended).
 | <a id="rule-3.4.bad-token-401"></a>A malformed, expired or revoked token: **401** with `WWW-Authenticate: Bearer error="invalid_token"`; `code` `invalid_token` or `expired_token`. | MUST |
 | On `/info`, both 401s carry the public `details` of 3.3. | MUST |
 | A valid token without the right: **403**. **Never the other way round**: a 403 for a bad password sends the user to an access list; a 401 for a permission problem opens a credentials dialog that cannot help. | MUST |
-| The app never stores the token in a project file; it keeps it in the PC's credential store, per server address and user. A server never expects it anywhere but the header. | MUST |
+| The app never stores the token in a project file; it keeps it in this PC's saved sign-ins (*File › Settings… › Server*, *Save sign-in*: encrypted for the Windows account), per server address. A server never expects it anywhere but the header. | MUST |
 
-How tokens are issued, stored, scoped, rotated or revoked is the server's business.
+How tokens are issued, stored, scoped, rotated or revoked is the server's business. The app
+asks for nothing but the token: a person pastes it in *File › Settings… › Server* (server type
+*Web server*, its address, *Token*), and *Test sign-in* calls `/info` with it (3.3).
 
 ### 3.5 Logins and roles
 
@@ -436,9 +463,9 @@ the data itself (`machine_id`), never by the login.
   administrator has given that login the `importer` role.
 - <a id="rule-3.5.not-a-manager"></a>A delete, restore or purge (E11–E13) from a login that is not a manager (nor an importer
   sending `"import": true` on a delete): `403 not_a_manager`.
-- The app asks for a manager's login at the moment of a delete, restore or purge, uses it for
-  that one request and never keeps it. So a manager's request is never queued: one that cannot
-  reach the server fails at once.
+- The app sends a delete, restore or purge with the PC's own sign-in for that server, so the
+  login a manager signs in with holds `manager` beside its other roles (`bench`, to run tests).
+  A manager's request is never queued: one that cannot reach the server fails at once.
 
 ### 3.6 Transport
 
@@ -504,7 +531,7 @@ and `X-Request-Id`:
 | `message` | yes | **One human sentence. The app shows it to the user**, with `path` when there is one. It is the server's chance to explain itself. |
 | `path` | no | The file or item concerned. |
 | `retry_after_s` | no | Integer seconds or `null`. |
-| `details` | no | An object: what 4.4 names for each code (`missing`, `current`, `changed`, `version`, `large`, `max_upload_bytes`, `max_file_bytes`, `content_sha256`, `format_version`, `known`). |
+| `details` | no | An object: what 4.4 names for each code (`missing`, `current`, `changed`, `version`, `large`, `max_upload_bytes`, `max_file_bytes`, `content_sha256`, `format_version`, `known`). A server may add keys of its own (the reference server adds `filter`, the parameter, to `unsupported_filter`); the app reads only these. |
 
 ### 4.2 Kinds
 
@@ -554,7 +581,7 @@ on 429, 503 and 507.
 |---|---|---|---|---|---|
 | <a id="rule-4.4.details"></a>409 | `missing_files` | `invalid` | A write references a file whose bytes are not where it says (not a part, not in the storage, held only by another project, or held but damaged). Nothing written. | `missing`: the versions | Puts them there and sends the same request again. An answer, not a failure. |
 | 409 | `run_conflict` | `corrupt` | A run with this `run_id` exists in the project with different content. | | Sets the entry aside. |
-| 409 | `changed` | `invalid` | P10: a file version named is no longer the server's. An import: a release number or report generation already taken by other content. | `current`: what the server holds now (P10: the test's documents now). `changed` (P10): the paths whose version is not the server's. | Shows the conflict. |
+| 409 | `changed` | `invalid` | P10: a file version named is no longer the server's. An import: a release number or report generation already taken by other content. | `current`: what the server holds now (P10: the test's files now, a map project path → File, every file under `tests/<test>/` and `functions/`, as P7 answers them; an imported P10: the Release holding that number, without documents; an imported E10: the Artifact of that generation). `changed` (P10): the project paths whose version is not the server's. | Shows the conflict. |
 | 409 | `same_as_release` | `invalid` | P10: `content` equals a release's under the same `test_id`. | `version`: that release | "Nothing to release: the files are exactly vN." |
 | 409 | `deleted` | `invalid` | An artifact push to a name a manager deleted (not a replay); a push of a run a manager purged; an annotation entry for a run a manager deleted. | | Sets the entry aside, says why. |
 | 409 | `version_exists` | `invalid` | L3: a library version held with other content. | `content_sha256`: the stored one | "Publish it under a new version." |
@@ -562,7 +589,7 @@ on 429, 503 and 507.
 | 409 | `unknown_operator` | `invalid` | A server listing U1: E1's `operator` or P10's `released_by` is none of its users (6.8). Nothing written. | | Sets the entry aside, says the name is none of the server's users. |
 | 409 | `unknown_board` | `invalid` | E1, E10, E15 (not an import) on a server whose `/info` says `boards_registered: true`: a run, a report or a draft, a board entry on a board that is not registered, which E4 does not list (3.3). Nothing written. | | Sets the run aside, says the board is not on the server. |
 | 409 | any other (the server's own) | `invalid` | One entry refused by a rule of the server's own (4.3). | | Sets that entry aside, shows the message; the others go on. |
-| 400 | `bad_request` | `invalid` | Among others: a part over 1 MiB; a path or project name a PC cannot hold; a P11 project breaking the test-id rules (5.3); a wrong `format_version`; a malformed `{test_id}`. | `large` (parts over 1 MiB); `format_version`, `known` | Sends the large file alone (B1) then the request again; refuses the name; says which test. |
+| 400 | `bad_request` | `invalid` | Among others: a part over 1 MiB; a path or project name a PC cannot hold; a P11 project breaking the test-id rules (5.3); a wrong `format_version`; a malformed `{test_id}`. | `large` (parts over 1 MiB); `format_version`, `known` | Never meets it for a large file: it sends every file over 1 MiB alone (B1) before the request. Refuses the name; says which test. |
 | 400 | `unsupported_filter` | `invalid` | A query parameter E2 or E8 does not define. | | Says the server cannot answer that search. |
 | 413 | `too_large` | `invalid` | A JSON request over `max_upload_bytes`, or a file alone over `max_file_bytes`. | `max_upload_bytes` or `max_file_bytes` | Says the file is too large for the server. |
 | 416 | `range_not_satisfiable` | `corrupt` | B2: a range past the file's end. Header `Content-Range: bytes */<size>`. | | Downloads the file whole. |
@@ -621,7 +648,7 @@ One file of a project, listed under its path.
 | `releases` | map test_id → list of Release | *answer* | Every release of the project, keyed by its test's `test_id`, each Release with its documents, oldest first. A deleted test's releases included. `{}`: none. Not in P1's list. |
 | `drafts` | list of Draft (with `test`) | no | P11 only: the drafts of its tests, as P9 sends them. |
 | <a id="rule-5.2.project-missing"></a>`missing` | map path → string | *answer* | Files of an `api` storage the server cannot give, by path (the bundle's archive as `bundle/`): `not_found` or `damaged`. Absent when none. A missing file never hides the project. |
-| <a id="rule-5.2.project-store-id"></a>`store_id` | integer | no | The storage this project's new files go to; absent: the server's active one. Set by the server's administrator. |
+| <a id="rule-5.2.project-store-id"></a>`store_id` | integer | no | The storage this project's new files go to; absent: the server's active one. Set by the server's administrator. Today's app writes to the active storage whatever this says (0): leave it absent. |
 
 **Paths that never travel as files.** A project's files are every file of its folder **except**:
 
@@ -801,7 +828,7 @@ One execution of one test on one board. **Written once.**
 | `started` | time | no | When the run started. |
 | `ended` | time | when `complete` | When the run was saved. |
 | `verdict` | string | no | `PASS`, `FAIL`, `ERROR`, `ABORTED`, `PARTIAL` or `SKIP`; absent for a run that produced no record. |
-| `complete` | boolean | yes | `true` when the run produced its record. An incomplete run is kept and listed, and **never becomes current**. |
+| `complete` | boolean | yes | `true` when the run produced its record. The bench's word: the server checks no file for it (a complete run may list no file). An incomplete run is kept and listed, and **never becomes current**. |
 | `operator` | string | no | The operator chosen at the run's start (a plain name, not proved). |
 | `machine_id` | string | yes | The bench that ran it. |
 | `station_id` | string | no | That bench's station name (else its hostname). |
@@ -880,7 +907,7 @@ A reading or a check. A reading has no criterion; a check judges readings agains
 | `validators` | list of string | no | The criterion as displayed (`27.8 <= x <= 28.2`). |
 | `criterion_kind` | string | no | One of `range`, `max`, `min`, `equals`, `tolerance`, `one_of`, `contains`, `matches`, `operator_decision`, `monotonic`, `aggregate`, `and`, `or`, `expr`. |
 | `limit_low`, `limit_high` | number | no | The criterion summed up as one pair of limits, in `units`, when one pair does. |
-| `criterion` | object | no | The whole criterion as the app's grammar holds it, with its own `kind`. Stored as sent. |
+| `criterion` | object | no | The whole criterion as the app's grammar holds it, with its own `kind`. Stored and answered as sent, its key order included at every level (as `info`, 5.10). |
 
 A value is never written twice (`value_num` or `value_text`), except the exact digits of an
 integer too large for a double: both (the number for range searches, the text exact).
@@ -925,7 +952,7 @@ One file of a run: a reference.
 
 | Field | Type | Req. | Meaning |
 |---|---|---|---|
-| <a id="rule-5.8.runfile-bytes"></a>`name` | string | yes | Its `/` path in the run (`step_4_SCOPE1.png`, `functions/rails.py`). |
+| <a id="rule-5.8.runfile-bytes"></a>`name` | string | yes | Its `/` path in the run (`step_4_SCOPE1.png`, `functions/rails.py`). Unique within the run: a run listing one name twice is `400 bad_request`. |
 | <a id="rule-5.8.runfile-role-mimetype"></a>`role` | string | yes | `record`, `log`, `functions`, `definition` or `attachment` (below). |
 | `size` | integer ≥ 0 | yes | Bytes. |
 | `sha256` | string (hex) | yes | Of its bytes, bare. |
@@ -959,7 +986,7 @@ changed, so one person's save never erases another's.
 |---|---|---|---|
 | `entry_id` | string | yes | A UUID made by the app; unique within its run. |
 | `kind` | string | yes | `comment` or `override`. |
-| `key` | string | yes | `test` (the whole run) or a check's stable key. |
+| `key` | string | yes | `test` (the whole run) or a check's stable key (`criterion range 9`): a string the app makes, opaque to the server, compared exactly. |
 | `text` | string or null | yes for a comment | A comment's text; `null` clears it. |
 | `value` | string or null | yes for an override | An override's verdict, one of `PASS`, `FAIL`, `ERROR`, `ABORTED`, `PARTIAL`, `SKIP` (another value: `400 bad_request`); `null` clears it. |
 | `replaces` | string or null | yes | The `entry_id` this person saw for that `kind` and `key` when editing; `null`: none. |
@@ -1013,7 +1040,7 @@ A report, an export or a report draft. `kind` + the board + `name` identify it.
 | `part_number`, `board_revision` | string | no | The rest of the board; absent: none, and always absent for an export. |
 | `name` | string | yes | Its file name (`2026-09-20_full-qual.html`). |
 | <a id="rule-5.10.artifact-fields"></a>`work_order` | string | no | A report's or draft's work order. |
-| `fields` | object (string values) | no | A report's or draft's own fields. A search by it may be slower. |
+| `fields` | object (string values) | no | A report's or draft's own fields. No call searches by them. |
 | <a id="rule-5.10.report-info-required"></a>`info` | object | a report: yes | Its record (a report's JSON record, an export's metadata). Kept verbatim, **key order included** (below). A report without one: `400 bad_request`, nothing written. |
 | `content` | object | draft only | A draft's content; a draft has no file. Kept as `info` is. |
 | `sha256` | string (hex) | yes | A report's or export's file (a report kept without its page: its page's, as sent, below). For a draft: its version (below). |
@@ -1131,7 +1158,7 @@ A board's results in one answer (E5).
 | `format_version` | integer | yes | 2 |
 | `board` | Board | yes | The board, with its `entries`. |
 | <a id="rule-5.12.tests-by-test-id"></a><a id="rule-5.12.runs-newest-first"></a>`tests` | list of `{test_id, pointer, runs}` | yes | One item per `test_id` that has at least one run on this board not deleted, **ordered by `test_id`** (byte order of the lower-case UUID). `pointer`: its TestPointer, or `null`. `runs`: its runs not deleted, as RunSummary, newest first by `run_id`, each with the `test` name it recorded. |
-| <a id="rule-5.12.include-current"></a>`current_runs` | list of Run | no | With `include=current`: each test id's current run in full (with the parts of its `api`-stored files). |
+| <a id="rule-5.12.include-current"></a>`current_runs` | list of Run | no | With `include=current`: each listed test id's current run in full (with the parts of its `api`-stored files), in the order of `tests`; `[]` when none. The run a pointer names, even one deleted since (only an imported delete on a server offering E6 leaves a pointer on a deleted run, 6.7). |
 
 <a id="rule-5.12.deleted-left-out"></a>A deleted run is left out. <a id="rule-5.12.all-deleted-not-listed"></a>A `test_id` whose runs are all deleted is not listed.
 
@@ -1171,7 +1198,7 @@ complete run pushed becomes current.
 | `format_version` | integer | yes | 1 |
 | `machine_id` | string | yes | Its identity. |
 | <a id="rule-5.14.label"></a>`label` | string | *answer* | Its station name (else its hostname): the one the latest request naming it gave, a run's `station_id` (E1) or an entry's `bench` (E7, E15). A request naming none leaves it as it is. Absent until a request names one. Never `""`; no length limit of its own. |
-| <a id="rule-5.14.bench"></a>`first_seen`, `last_seen` | time | *answer* | The first and last request that named it (by `machine_id` in the body). The server's own bookkeeping, imports included; never imported. |
+| <a id="rule-5.14.bench"></a>`first_seen`, `last_seen` | time | *answer* | The first and last request that named it (by `machine_id` in the body). The server's own bookkeeping, imports included; never imported. The reference counts a new run (E1) and every E10 save (a draft's included), every E6, E7 and E15 call it takes (their replays too), and every delete, restore or purge (E11–E13); an E1 or E10 replay, a release (P10), a library item (L3) and a draft in P9/P11 leave it as it was. A bench named only by those has no row. |
 
 ### 5.15 Storage
 
@@ -1204,7 +1231,11 @@ Older files stay readable where they are, in a storage no longer active.
 ### 5.16 LibraryItem
 
 One version of one item of the company's library: something a PC can install.
-<a id="rule-5.16.every-kind"></a>The server takes every kind below.
+<a id="rule-5.16.every-kind"></a>The server takes every kind below. Today's app shows and
+publishes six of them in its Library window (*Bundles*, *Configuration templates*, *Reports*
+with the report tools, *Export templates*, *Wording sets*): `bundle`, `config`, `report`,
+`report_tool`, `export`, `wording`. The other five reach a PC as packages (*Package Sources*), not
+through the server; another client may publish them.
 
 | `kind` | What it is | Its manifest (where the app reads its id and version) |
 |---|---|---|
@@ -1228,8 +1259,8 @@ One version of one item of the company's library: something a PC can install.
 | `version` | string | yes | Its version. `<id>@<version>` within its `kind` is its identity, **compared exactly**. |
 | `content_sha256` | string (hex) | yes | The digest of the item's files, its manifest left out: every file but the manifest, in the byte order of its `/` path, each adding its path, a NUL, its own sha256 and a NUL. A bundle's digest counts its manifest too, under the path `bundle.json`, its sha256 being that of its JSON without `bundle_sha256`, `content_bytes` and `created_at`, keys sorted, no blank, UTF-8; a report tool's alike, under `schema.json`, without `content_sha256` and `content_bytes`. Equal on both sides: the same item. (A bundle's manifest calls it `bundle_sha256`.) The server stores it, never computes it. |
 | `content_bytes` | integer ≥ 0 | no | The size of the files that digest counts, the manifest left out. |
-| `manifest` | object | no | The item's manifest, **verbatim, never read**: the server does not check that its id and version are the item's. Absent in L1's list. |
-| <a id="rule-5.16.contains-code-400"></a><a id="rule-5.16.code-needs-publisher"></a>`contains_code` | boolean | yes | `true` for an item holding Python a PC would run. The publisher's word: the server opens no archive. It refuses only `false` for the five kinds that always hold code (`capability`, `wizard`, `tool`, `package`, `report_tool`): `400 bad_request`. Only a `publisher` login publishes an item with `true`. The installing PC looks in the archive itself and treats one holding Python as code whatever the flag says. |
+| `manifest` | object | no | The item's manifest, **verbatim, never read**, key order included at every level (as 5.10's `info`): the server does not check that its id and version are the item's. Absent in L1's list. |
+| <a id="rule-5.16.contains-code-400"></a><a id="rule-5.16.code-needs-publisher"></a>`contains_code` | boolean | yes | `true` for an item holding code a PC would run: Python (a `.py`, `.pyw`, `.pyz` or `.whl` file), or a report tool's program (a `report_tool`, or a `config` carrying one under `templates/report_tools/`, whatever its files are named: it may be an `.exe`). The publisher's word: the server opens no archive. It refuses only `false` for the five kinds that always hold code (`capability`, `wizard`, `tool`, `package`, `report_tool`): `400 bad_request`. Only a `publisher` login publishes an item with `true`. The installing PC looks in the archive itself and treats one holding Python as code whatever the flag says. |
 | `archive` | File | yes | The version's folder as one zip; a part or a storage reference like any file. Over 1 MiB it is sent alone first (B1, owner `library`). |
 | `missing` | map | *answer* | `{"archive": "not_found" \| "damaged"}` when its archive is in an `api` storage and the server cannot give it; absent otherwise. |
 | `published_at` | time | *answer* | When the server took it. |
@@ -1335,7 +1366,8 @@ lists every call of its group:
 | P3 | Syncs a project by what changed since its last read. | Each sync pass reads the whole project (P2); every token is `""` (P2). |
 | P4, P5, P6 | Lists a project's tests; reads several tests in one request. | Reads a test by its name (P7), or the whole project. |
 | P8, P8b | Lists a test's releases and reads one release alone. | Reads them with the project (P2 holds every release). |
-| E2, P4, E14, E16, E17 | **Search**: runs (E2) across boards and dates by any filter, beside the reports E8 (a core call) lists, and the tests, benches, operators and readings the filters propose (P4, E14, E16, E17; the boards by E4). | No search; a board's results still open (E4, E5), the reports still list (E8). |
+| E2 | **Search**: runs across boards and dates by any filter, beside the reports E8 (a core call) lists. | No search; a board's results still open (E4, E5), the reports still list (E8). |
+| P4, E14, E16, E17 | What Search's fields propose: the project's tests (P4), benches (E14), operators (E16), a test's readings (E17); the boards by E4. Each call fills its own field. | That field proposes nothing: the Bench field is greyed and says "… does not list its benches"; in the Operator and Measurement fields a value can still be typed. |
 | E6 | **Set current**: a person picks which run of a test counts on a board. | The pointer rule alone (5.13): the newest complete run counts. |
 | E15 | **Board entries**: a board's lot and its own fields. | None. |
 | E2, E11, E12, E13 | **Delete and trash**: a manager deletes, restores and purges runs and artifacts (E11–E13); the trash lists them (E2, and E8 — a core call — with `deleted=only`). <a id="rule-6.1.manager-calls-need-a-manager"></a>A server lists E11, E12 and E13 only when some login can hold the role `manager` (3.5): where nobody may delete, it lists none of them, and the app greys Delete, saying why. | Nothing is ever deleted through the app. |
@@ -1417,10 +1449,10 @@ The server leaves those parts out; the JSON still lists the files.
 
 #### Writing: the bytes first, then the JSON
 
-1. For each file the JSON will reference, the app picks the active storage (the project's
-   `store_id`, else the server's active one, from S1) and makes sure the bytes are there:
-   - another backend: the app uploads to it itself (7.2);
-   - <a id="rule-6.2.held-blob-reference"></a>`api`: a part of the request itself, left out when the app knows the server holds it
+1. For each file the JSON will reference, the app takes the storage S1 marks `active`, which
+   today must be of backend `api` (the app sends nothing otherwise, section 0), and makes sure the
+   bytes are there:
+   - <a id="rule-6.2.held-blob-reference"></a>a part of the request itself, left out when the app knows the server holds it
      (sent before to this project and accepted, or read from the server); a file over 1 MiB is
      sent alone first with B1, never as a part.
 2. One `POST` of the JSON, referencing each file by its hash and `store_id`.
@@ -1517,32 +1549,44 @@ when it carries parts, plain JSON otherwise. Role: `bench`.
 ```
 json:
 {"changes": [
-  {"path": "tests/T1/procedure.json", "replaces": "sha256:9f2c…", "text": "…"},
-  {"path": "tests/T5/test.json",      "replaces": null,
+  {"path": "tests/T1/procedure.json", "replaces": "sha256:9f2c…", "version": "sha256:0d41…",
+   "size": 4188, "text": "…"},
+  {"path": "tests/T5/test.json",      "replaces": null, "version": "sha256:c7e2…", "size": 70,
    "text": "{\"active\": \"text\", \"test_id\": \"8d02e6b1-…\"}\n"},
-  {"path": "tests/T5/procedure_text.md", "replaces": null, "text": "…"},
+  {"path": "tests/T5/procedure_text.md", "replaces": null, "version": "sha256:5a90…", "size": 812,
+   "text": "…"},
   {"path": "documents/manual.pdf",    "replaces": "sha256:a913…", "version": "sha256:c2f0…",
-   "size": 1902455, "store_id": 1},
+   "size": 190245, "store_id": 1},
   {"path": "tests/T2/test.py",        "replaces": "sha256:77de…", "delete": true},
   {"path": "tests/T3", "replaces_folder": {"test.py": "sha256:…", "test.json": "sha256:…"},
    "move_to": "tests/T4"},
   {"bundle": {"bundle_id": "baseline", "bundle_version": "3.1.0", "bundle_sha256": "…"},
-   "replaces": "sha256:3b7a…", "version": "sha256:e19d…", "size": 1790112, "store_id": 1}],
+   "replaces": "sha256:3b7a…", "version": "sha256:e19d…", "size": 179011, "store_id": 1}],
  "drafts": [{"test": "T1", "test_id": "3f9c2a1e-…", "based_on": 4, "fingerprint": "…", "content": "…"},
             {"test": "T5", "test_id": "8d02e6b1-…", "fingerprint": "…", "content": "…"}]}
 sha256:c2f0…   the PDF's bytes        (storage 1 is the API server here)
 sha256:e19d…   the bundle's zip
 ```
 
+(Both files are under 1 MiB, so they ride as parts; a larger one is sent first by B1 and has no
+part here, 6.6.)
+
 <a id="rule-P9.shapes"></a>The five shapes of a change:
 
 | Change | Fields | Meaning |
 |---|---|---|
-| write text | `path`, `replaces`, `text` | Write a text document. `replaces`: the version replaced, `null` for a new file. |
+| write text | `path`, `replaces`, `text` (`version`, `size`) | Write a text document. `replaces`: the version replaced, `null` for a new file. `version` and `size`, optional: those of the text's UTF-8 bytes (the app sends both; the server computes them when absent; one sent that does not match: `400 bad_request`, 2.9). |
 | write a stored file | `path`, `replaces`, `version`, `size`, `store_id` | Write a binary file by reference. |
 | delete | `path`, `replaces`, `delete: true` | Delete the file at that version. |
 | move a folder | `path`, `replaces_folder`, `move_to` | Move a folder. `replaces_folder` maps each file in it (relative name) to its version. |
-| a new bundle | `bundle` (`bundle_id`, `bundle_version`, `bundle_sha256`?), `replaces`, `version`, `size`, `store_id` | Replace the bundle's archive. |
+| a new bundle | `bundle` (`bundle_id`, `bundle_version`, `bundle_sha256`?), `replaces`, `version`, `size`, `store_id` | Replace the bundle's archive. `replaces`: the archive's version replaced, `null` when the project had none. |
+
+The app sends writes, deletes, a test's rename (a move of `tests/<old>` to `tests/<new>`) and a
+new bundle; a move of any other folder only comes from another client. A change's shape is told
+by its fields, in this order: `bundle` (a new bundle; a `path` beside it is not read), `move_to`
+or `replaces_folder` (a move), `delete` (`true`), `text` (a text write), else a stored file. A
+change of none of these shapes, or missing a field its shape needs, is malformed: `400
+bad_request`.
 
 `drafts`: one per test whose documents this request changes, with its `test` and `test_id`, as
 the app computed them (5.3). The server never computes them.
@@ -1554,7 +1598,9 @@ the app computed them (5.3). The server never computes them.
   "version": "sha256:…", "current": File, "kind": "…", "message": "…"}]}
 ```
 
-<a id="rule-P9.results"></a>One result per change, in order; the bundle's `path` is `bundle/`. `token` is the project's after
+<a id="rule-P9.results"></a>One result per change, in order: `path` as the change sent it; the bundle's `path` is `bundle/`.
+`version` comes with `saved` for a write or a bundle (none for a delete or a move); `kind` and
+`message` with `refused` (a kind of 4.2, `invalid` for the contract's own refusals). `token` is the project's after
 this request. A client never reads on from it: its next P3 starts from the token of its last
 read (see P3).
 
@@ -1614,8 +1660,8 @@ The server:
    A server listing U1 then checks `released_by`: none of its users, `409 unknown_operator`
    (6.8).
 2. <a id="rule-P10.changed"></a>Checks every file version named is still what it holds. Else `409 changed`, with
-   `details.current` the test's documents now and `details.changed` the paths whose version is
-   not the server's.
+   `details.current` the test's files now (project path → File, as P7's `files`) and
+   `details.changed` the project paths whose version is not the server's.
 3. <a id="rule-P10.same-as-release"></a>Refuses a `content` equal to a release's under the same `test_id`: `409 same_as_release`,
    `details.version` that release.
 4. <a id="rule-P10.two-files-one-name-400"></a>Keeps each named file under its name in the test: a path under `tests/<test>/` without that
@@ -1626,15 +1672,30 @@ The server:
 <a id="rule-P10.answer-light"></a>Answer `200`: the new Release without its documents (`{"version": 5, "test_id", "test",
 "released_at", "released_by", …}`). A release is never changed afterwards.
 
+A P10 sent again after it was saved (its answer lost) is refused by step 3: `409
+same_as_release`, `details.version` the release it made, unless a file it names was changed on
+the server since (then step 2's `409 changed`). Bench shows the error's message ("Nothing to
+release: the files are exactly vN."). Without `"import": true`, a `documents` map is not read: `files` names what
+is released.
+
 #### P11 · `POST /projects`
 
 Optional (6.1): a server not listing it answers `501 unsupported`, nothing created.
 
-<a id="rule-P11.create"></a>A new project. Role: `bench`. Body: a Project (`format_version`, `project_id`, `name`, `files`,
-optional `bundle`, optional `drafts`) + parts. `config/config.json` among the files holds the
+<a id="rule-P11.create"></a>A new project. Role: `bench`. Body: a Project (`format_version`, `name`, `files`, optional
+`project_id`, optional `bundle`, optional `drafts`) + parts. `config/config.json` among the files holds the
 `project_id`.
 
+- The project's id is the one `config/config.json` holds (that file is required, as text: a JSON
+  object holding the lower-case UUID as `"project_id"`), else `400 bad_request`. The body's own
+  `project_id` may be left out (the app leaves it out); when sent, it equals that one, else `400
+  bad_request`.
 - `name` follows the folder rule of 5.2, else `400 bad_request`.
+- <a id="rule-2.10.file-and-folder"></a>Two paths of `files` that are one path by 2.10 (they differ only by case), or a path that is a
+  file in one entry and a folder of another (`a/b` beside `a/b/c`): `400 bad_request`, nothing
+  written. In P9 a write or a move that would make a path a file and a folder at once is
+  `refused` (kind `invalid`) alone; a write to another case spelling of a file is a write to that
+  file (2.10).
 - A path that never travels (5.2) or that a PC cannot hold (2.10): `400 bad_request`.
 - A test folder whose `test.json` holds no lower-case UUID as `test_id`, or two tests holding one
   `test_id`: `400 bad_request`, nothing written.
@@ -1659,21 +1720,27 @@ POST /api/v1/projects/{project}/runs        application/json, or multipart/form-
   sha256:<hex> …   only for an `api` storage: one part per file the server may not hold
 ```
 
-The server does this **in one step that either all happens or none of it**:
+The server does this **in one step that either all happens or none of it**, in this order
+(the first check that fails answers, nothing written):
 
-1. Checks every RunFile names a storage it lists (unknown `store_id`: `400 bad_request`) and that
-   the bytes are there: a part of this request or a blob this project already holds whole, for an
-   `api` storage; for another storage, when the server can see it. Any missing: `409
-   missing_files`, `details.missing`, nothing written.
-2. <a id="rule-E1.creates-project-board"></a><a id="rule-E1.project-name"></a>Creates the project when it does not know `project_id` (a project whose files live elsewhere
-   keeps only its evidence here; `project_name` names it), and the board when it is new.
-3. <a id="rule-E1.push"></a>Stores the run. When the `run_id` exists already in this project, deleted or not:
-   - <a id="rule-E1.replay"></a>the same JSON (the same sha256 of its bytes, every encoding undone) is a replay: `already`,
-     and a deleted run stays deleted;
-   - <a id="rule-E1.run-conflict"></a>a different one: `409 run_conflict`, kind `corrupt`.
-   <a id="rule-E1.purged-409"></a>A `run_id` a manager purged: `409 deleted` (a replay never brings a purged run back).
-4. Files the run under its `test_id` and applies the pointer rule (5.13) to that test id's mark on
-   the board.
+1. The body's form: the `400 bad_request` below.
+2. <a id="rule-E1.purged-409"></a>A `run_id` a manager purged: `409 deleted` (a replay never brings a purged run back).
+3. <a id="rule-E1.push"></a>A `run_id` the project holds already, deleted or not:
+   <a id="rule-E1.run-conflict"></a>a different JSON is `409 run_conflict`, kind `corrupt`; the same
+   JSON (the same sha256 of its bytes, every encoding undone) is a replay, answered at step 6.
+4. A new run only (never a replay, never an import, 6.7): on a server listing U1, its
+   `operator` (6.8); on a server registering its boards, its board (3.3).
+5. Every RunFile names a storage it lists (unknown `store_id`: `400 bad_request`) and its bytes
+   are there: a part of this request or a blob this project already holds whole (sent before
+   by B1, or by an earlier push), for an `api` storage; for another storage, when the server can see it. Any missing: `409 missing_files`,
+   `details.missing`. A replay is checked too: the bench sends the parts again, which heal a blob
+   lost or damaged since.
+6. <a id="rule-E1.replay"></a>A replay answers `already`; a deleted run stays deleted.
+7. <a id="rule-E1.creates-project-board"></a><a id="rule-E1.project-name"></a>Otherwise it
+   creates the project when it does not know `project_id` (a project whose files live elsewhere
+   keeps only its evidence here; `project_name` names it) and the board when it is new, stores the
+   run, files it under its `test_id` and applies the pointer rule (5.13) to that test id's mark on
+   the board (an import: as 6.7 says, no pointer moves on a server offering E6).
 
 Other refusals, `400 bad_request`: a board name `""` or with blanks around it; a value of
 `extra` that is not a string; a `format_version` other than 2. <a id="rule-E1.project-id-match"></a>A `project_id`
@@ -1715,7 +1782,7 @@ Paged. Across projects when `project_id` is absent. <a id="rule-E2.filters"></a>
 | `from`, `to` | `ended` within `[from, to)`. A run with no `ended` never matches either. |
 | <a id="rule-E2.bound-without-measurement-400"></a>`measurement`, `value_min`, `value_max` | Runs with a measurement of that name, in any phase and attempt. With a bound, its `value_num` within the bounds, both inclusive (no `value_num`: no match, a truth's `TRUE` or `FALSE` included, 5.7); with no bound, any value. A bound without `measurement`: `400 bad_request`. |
 | <a id="rule-E2.deleted-only"></a>`deleted` | `exclude` (default), `include`, `only`. |
-| <a id="rule-E2.limit-cursor"></a>`limit` | At most this many rows; absent: 100. The server may lower a larger one to its own ceiling, never below 500. |
+| <a id="rule-E2.limit-cursor"></a>`limit` | At most this many rows; absent: 100. The server may lower a larger one to its own ceiling, never below 500. Every page but the last holds exactly that many rows (the limit asked, or the ceiling): with `limit=500` and 501 runs, a page of 500, then one of 1. |
 | `cursor` | The previous answer's `cursor`. |
 
 Any other parameter: `400 unsupported_filter`.
@@ -1743,7 +1810,10 @@ its boards (3.3), every board registered is listed, before its first run too, an
 
 <a id="rule-E5.board"></a>Answer: the BoardResults (5.12) + parts. `include=current` adds each test id's current Run in
 full. Not paged. A board the server does not know (in a project it may never have seen) is not an
-error: the board with no runs and no entries. The twin takes the board in the query and `have`
+error: the board with no runs and no entries: `{"format_version": 2, "board": {"format_version": 2,
+"serial": …, "part_number": …, "board_revision": …, "details": {}, "entries": []}, "tests": []}`
+(the names as asked, absent parts left out), with `"current_runs": []` when `include=current`
+asks. The twin takes the board in the query and `have`
 and `include` in the body.
 
 #### Addressing one board (E5, E6, E9, E15)
@@ -1813,7 +1883,7 @@ Paged, as E2. Parameters:
 | <a id="rule-E8.verdict"></a>`verdict` | One or more, comma-separated: the artifacts whose `verdict` is one of them, compared exactly (one of six fixed words, as E2's). |
 | <a id="rule-E8.from-to"></a><a id="rule-E8.from-to-bounds"></a>`from`, `to` | `generated` within `[from, to)`. An artifact with no `generated` never matches either. |
 | `deleted` | `exclude` (default), `include`, `only`. |
-| <a id="rule-E8.generations"></a>`generations` | `latest` (default: each name's newest generation) or `all` (every generation of each name, each a row of its own, placed by its own `generated`). |
+| <a id="rule-E8.generations"></a>`generations` | `latest` (default: each name's newest generation) or `all` (every generation of each name, each a row of its own, placed by its own `generated`). With `latest`, the newest generation is picked first, then the other filters judge it: a name whose newest generation fails them is not listed, even when an older one would pass. `kind`, the board's names and `deleted` judge the name. |
 | <a id="rule-E8.include-info"></a>`include` | `info` only: keeps each row's `info`. A draft's `content` is never listed. |
 | <a id="rule-E8.limit-cursor"></a>`limit`, `cursor` | As E2's. |
 
@@ -1830,7 +1900,9 @@ part number, revision and name, each ascending by case folding ("none" first), t
 <a id="rule-E9.generation"></a>Answer: one Artifact + its part (none for a draft, or for a report kept without its page,
 5.10): the newest generation, or generation `n` with `generation=n`. A
 <a id="rule-E9.draft-generation-404"></a>generation the name does not hold, or `generation` on a draft (which has none): `404 not_found`.
-The board parameters are required (above).
+A `generation` that is not a positive integer (`generation=` included): `400 bad_request`. The
+board parameters are required (above). A deleted artifact still answers, with its `deleted_*`,
+as a deleted run does (E3).
 
 #### E10 · `POST /projects/{project}/artifacts`
 
@@ -1838,6 +1910,14 @@ Push a report, an export or a draft. Role: `bench` (importer: 6.7). The Artifact
 file first put in the active storage, or a part of the same request for an `api` storage. A
 report always carries its record, `info`, and its page; a server may keep the record alone
 (5.10).
+
+One exception, in an import only (6.7): a report the source kept as its record alone and whose
+page the mover cannot draw (its template fails or is not on that PC). It is sent with `info`,
+`size: 0`, `store_id` the active storage, **no part**, and as `sha256` the SHA-256 of the UTF-8
+bytes `procedo report without its page` + a line feed + the record's JSON text (no file has
+those bytes). A server keeping the record alone takes it as any report; one keeping every report
+with its page answers `409 missing_files` naming it, and the mover reports that report as not
+carried.
 
 | Case | Answer |
 |---|---|
@@ -1938,7 +2018,9 @@ Answer:
 
 #### E14 · `GET /benches`
 
-<a id="rule-E14.benches"></a>Answer: `{"benches": [Bench]}`.
+<a id="rule-E14.benches"></a>Answer: `{"benches": [Bench]}`: every bench a request ever named, in any order (the app sorts
+them; the reference server answers them by `machine_id`). No parameter: any is `400 bad_request`
+(2.11).
 
 #### E15 · `POST /projects/{project}/boards/{serial}/entries?part_number=…&board_revision=…`
 
@@ -2001,6 +2083,7 @@ part of the same `multipart/form-data` request (over 1 MiB: B1 first, owner `lib
 
 - Role: `bench` for an item with `contains_code: false`; `publisher` for any item. Otherwise
   `403 forbidden`.
+- The body's `kind` is the path's `{kind}`: another, or a kind none of 5.16's, `400 bad_request`.
 - `contains_code: false` for `capability`, `wizard`, `tool`, `package` or `report_tool`: `400 bad_request`.
 - Same `<id>@<version>` and same `content_sha256`: `already`. Other content: `409
   version_exists`. A case-only twin: `409 exists`.
@@ -2064,7 +2147,12 @@ when the owner holds those bytes whole already. A damaged copy is replaced.
 - A range past the end: `416 range_not_satisfiable` (kind `corrupt`), with `Content-Range: bytes
   */<size>`.
 - Several ranges, or a `Range` the server does not read: the whole file, `200`.
-- <a id="rule-B2.owner-404"></a>Bytes the owner does not hold (another project's included): `404 not_found`.
+- <a id="rule-B2.owner-404"></a>Bytes the owner does not hold (another project's included), or holds only damaged: `404 not_found`.
+- The range forms, as the reference server reads them: `bytes=<first>-` (to the end),
+  `bytes=<first>-<last>` (a `<last>` past the end is the end), `bytes=-<n>` (the last `n`
+  bytes). `<first>` at or past the size, `<last>` before `<first>`, `bytes=-0`, or any range of
+  an empty file: `416`. A header in another form (another unit, no `-`, not digits): the whole
+  file, `200`.
 - <a id="rule-B2.any-size"></a>B2 answers **any** file the owner holds, one of at most 1 MiB too (a client that holds no part
   of it reads it alone).
 - Storage and `{sha256}` rules as B1. Open to every login.
@@ -2080,7 +2168,11 @@ went in. Some fields are normally set by the server, never by a client:
 - the `deleted_*` fields (a run's `deleted_was_current` included);
 - a pointer's `ended`, `machine_id` and `updated_at`.
 
-An import carries them as they were.
+An import carries them as they were. One the source has no value for is left out, and the
+server then sets it as for a bench (its own time; the next number for a release or a
+generation): a run without `pushed_at` gets the server's time, an entry without `received_at`
+stays without one (E7, E15 below). A draft (E10) has no generation: its import keeps the
+board, its `content` and `sha256` as sent, as a bench's draft.
 
 **Imports are optional** (6.1): only a server listing `import` in `/info`'s `calls` takes one. A
 server that does not list it never grants the `importer` role and answers every `"import": true`
@@ -2101,10 +2193,10 @@ Per call:
 | Call | With `"import": true` |
 |---|---|
 | <a id="rule-import.E1-no-pointer"></a>E1 | The run keeps the `pushed_at` sent. On a server offering E6, **no pointer moves**: the importer sets each one (E6). <a id="rule-import.E1-rule-without-E6"></a>On a server **not** offering E6 (its `/info` `calls` does not list it), the imported run moves the pointer **as a bench's run does** (the pointer rule, 5.13): the newest complete run becomes current, the latest `ended`, a tie going to the greater `run_id`, whatever order the runs come in. |
-| <a id="rule-import.E6-as-sent"></a>E6 | The pointer is set exactly as sent: `run_id` (or `null`), `ended`, `machine_id`, `updated_at`; `replaces` not checked. The run named must exist, on that board and test, be complete and not deleted (else `404` / `400` as for a bench). Without `ended`, the pointer takes its run's `ended`; without `updated_at`, the server's time. |
+| <a id="rule-import.E6-as-sent"></a>E6 | The pointer is set exactly as sent: `run_id` (or `null`), `ended`, `machine_id`, `updated_at`; `replaces` not checked (it may be left out). The run named must exist, on that board and test, be complete and not deleted (else `404` / `400` as for a bench). Without `ended`, the pointer takes its run's `ended`; without `updated_at`, the server's time. |
 | <a id="rule-import.E7-E15-received-at"></a>E7, E15 | Each entry keeps its `received_at`, or stays without one when none is sent. An entry's `current` is never imported: it is computed. |
 | <a id="rule-import.E10-generation"></a>E10 | A report or export keeps the `generation` sent. One the name already holds with another file or `info`: `409 changed`, <a id="rule-import.E10-changed-current"></a>`details.current` the Artifact of that generation, its `info` included (what the app compares a record it moves with). |
-| <a id="rule-import.E11-E12-delete"></a>E11, E12 (delete) | The delete keeps `deleted_at`, `deleted_by`, `deleted_bench` and (a run's) `deleted_was_current` as sent. On a server offering E6 it **hands nothing on**: <a id="rule-import.delete-keeps-pointer"></a>a pointer naming the run deleted keeps naming it, until the importer sets that pointer (E6) or a purge hands it on: E5 answers it as it is, and the run's `current` stays `true`. <a id="rule-import.delete-replay"></a>An imported delete of a run or an artifact **deleted already** is a replay, as a bench's is (E11, E12): `200`, nothing changed, the first `deleted_*` (and `deleted_reason`) kept, not the ones sent. <a id="rule-import.delete-hands-on-without-E6"></a>On a server **not** offering E6, an imported delete of a run hands the pointer on **as a bench's delete does** (5.13): to the newest remaining complete run not deleted (the latest `ended`, then the greatest `run_id`), or no pointer when none remains; a pointer there never names a deleted run. |
+| <a id="rule-import.E11-E12-delete"></a>E11, E12 (delete) | The delete keeps `deleted_at`, `deleted_by`, `deleted_bench` and (a run's) `deleted_was_current` as sent, those four sent under those names in the delete's body beside its usual fields (`reason` kept as `deleted_reason`, `station` as `deleted_station`, `deleted_by_name`). On a server offering E6 it **hands nothing on**: <a id="rule-import.delete-keeps-pointer"></a>a pointer naming the run deleted keeps naming it, until the importer sets that pointer (E6) or a purge hands it on: E5 answers it as it is, and the run's `current` stays `true`. <a id="rule-import.delete-replay"></a>An imported delete of a run or an artifact **deleted already** is a replay, as a bench's is (E11, E12): `200`, nothing changed, the first `deleted_*` (and `deleted_reason`) kept, not the ones sent. <a id="rule-import.delete-hands-on-without-E6"></a>On a server **not** offering E6, an imported delete of a run hands the pointer on **as a bench's delete does** (5.13): to the newest remaining complete run not deleted (the latest `ended`, then the greatest `run_id`), or no pointer when none remains; a pointer there never names a deleted run. |
 | <a id="rule-import.P10"></a>P10 | The release is filed under the path's `test_id` **whether or not a test holds it now** (a deleted test's releases move too). It keeps `version`, `released_at` and `test` (the name it was released under). Its documents travel whole as `documents` (the Release's own map: text, or references whose bytes are parts of the same `multipart/form-data` request, sent alone with B1, or held already) in place of `files`. Under an id no test holds, `test` and `documents` are required: without either, `400 bad_request`. Its number taken by the same release (same `content` and `fingerprint`): answered again. By another: `409 changed`. |
 
 - **Pointers are the source's where the server offers E6.** An imported run moves no pointer;
@@ -2159,8 +2251,12 @@ The name is kept as sent (a record, 2.4). A server that does not list U1 checks 
 ## 7. File storages the app reaches itself
 
 **Read this first.** Section 7 concerns file storages other than the server itself: a folder on a
-share, an FTPS server, an SFTP server. Their bytes never pass through the API: the app reads and
-writes them directly, and the API carries only references.
+share, an FTPS server, an SFTP server. Their bytes never pass through the API: the app is to read
+and write them directly, and the API carries only references.
+
+**Today's app does not reach them yet** (0): it writes and reads bytes only through an `api`
+storage, and never sends S2–S4. This section fixes what a server does once it does; the kit
+checks it with plain HTTP. A server for today's app lists one storage, `api`, active.
 
 - **A server that keeps every byte itself** (one storage, backend `api`) **can skip 7.1 and 7.2.**
 - **7.3 applies to a server listing S2, S3 and S4** (optional, 6.1): a project's own
@@ -2326,7 +2422,9 @@ itself: run that first, it should all pass.
 **To run it against your server:**
 
 1. Make two logins on a **test instance** of your server, each with a token: a bench login with
-   the roles `bench` and `publisher`, and a manager login with the role `manager` (3.5).
+   the roles `bench` and `publisher`, and a manager login with the role `manager` alone, whose
+   name is not `alice` (3.5); for the full kit, the optional logins below too.
+   A skipped case names the variable or the call it needs (`python -m pytest -rs` lists them).
 2. Leave room in your limits: `max_upload_bytes` and `max_file_bytes` of at least 4 MiB.
    If your server lists U1, make the users the kit's runs and releases name active on it (the
    kit's `README.md` lists them): it checks every `operator` (6.8).
@@ -2337,7 +2435,10 @@ itself: run that first, it should all pass.
    | `PROCEDO_KIT_SERVER` | Your base address, as a user types it: `https://serve.com/testprocedure/` |
    | `PROCEDO_KIT_BENCH_TOKEN` | The bench login's token |
    | `PROCEDO_KIT_MANAGER_TOKEN` | The manager login's token |
-   | `PROCEDO_KIT_IMPORTER_TOKEN` | Optional: a login with the role `importer` (6.7), on a server listing `import`; unset, the import's cases are skipped |
+   | `PROCEDO_KIT_IMPORTER_TOKEN` | Optional: a login with the role `importer` alone (6.7), on a server listing `import`; unset, the import's cases are skipped |
+   | `PROCEDO_KIT_MOVER_TOKEN` | Optional: a login with `bench` and `importer` (3.5), on a server listing `import`; unset, the cases moving data in through the app's client are skipped |
+   | `PROCEDO_KIT_BENCH_ONLY_TOKEN` | Optional: a login with `bench` alone, no `publisher`; unset, the cases telling a bench from a publisher (L3, B1) are skipped |
+   | `PROCEDO_KIT_BOARDS_PROJECT` | Only on a server registering its boards: a `project_id` holding at least one registered board |
    | `PROCEDO_KIT_CA_BUNDLE` | Optional: the CA bundle (PEM) that signs your certificate |
 
    ```
@@ -2385,6 +2486,6 @@ streaming uploads).
 
 ## 9. The machine-readable twin
 
-<a id="rule-9.twin-schemas"></a>`procedo_api.openapi.yaml` (OpenAPI 3.1) is the machine-readable twin of this document: every
+<a id="rule-9.twin-schemas"></a>`procedo_api.openapi.yaml` (OpenAPI 3.1; in the server kit, `suites/procedo_api.openapi.yaml`) is the machine-readable twin of this document: every
 call, every object's JSON schema, the multipart bodies and the error envelope. Use it to generate
 a server skeleton or to validate bodies.

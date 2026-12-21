@@ -49,7 +49,7 @@ class Call:
     body: dict | None = None
     raw_json: bytes | None = None
     parts: dict[str, bytes] = field(default_factory=dict)
-    raw_body: bytes = b""  # a call that takes the bytes themselves (§3.4b)
+    raw_body: bytes = b""  # a call that takes the bytes themselves (contract §6.6)
     wire: bytes = b""  # the body as it came, before any Content-Encoding was undone
     headers: dict[str, str] = field(default_factory=dict)  # the request's, names lower case
 
@@ -63,8 +63,8 @@ class Call:
         return self.body is not None and import_flag(self.body)
 
     def importing(self) -> bool:
-        """``"import": true`` from a login with the importer role (§6.10), whatever other roles it
-        holds (§3.5); else the fields are ignored."""
+        """``"import": true`` from a login with the importer role (contract §6.7), whatever other
+        roles it holds (contract §3.5); else the fields are ignored."""
         roles = self.user.roles
         if "bench" in roles and self.state.broken("3.5.importer-beside-bench"):
             return False
@@ -74,7 +74,8 @@ class Call:
         return self.method == "POST"
 
     def have(self) -> set[str]:
-        """The sha256 hex the client holds: ``?have=`` on a GET, ``{"have": [...]}`` on a read twin."""
+        """The sha256 hex the client holds: ``?have=`` on a GET, ``{"have": [...]}`` on a read
+        twin."""
         if self.is_read_twin():
             values = self.json().get("have", [])
             if values is None:
@@ -88,10 +89,12 @@ class Call:
         return set() if self.state.broken("6.2.have") else held
 
     def board_address(self) -> tuple[str | None, str | None]:
-        """``part_number`` and ``board_revision`` of a call naming one board (§5.2, Addressing).
+        """``part_number`` and ``board_revision`` of a call naming one board (contract §6.4,
+        Addressing).
 
-        Both are required, in the query (a read twin's included, §3.4), an empty value meaning
-        "none", so a call that forgot them never reaches the "no part number" board by mistake.
+        Both are required, in the query (a read twin's included, contract §6.2), an empty value
+        meaning "none", so a call that forgot them never reaches the "no part number" board by
+        mistake.
         """
         found = []
         for name in ("part_number", "board_revision"):
@@ -112,6 +115,6 @@ class Call:
 class Answer:
     obj: dict
     parts: list[Part] = field(default_factory=list)
-    raw: bytes | None = None  # a file's bytes themselves, in place of JSON (§3.4b)
+    raw: bytes | None = None  # a file's bytes themselves, in place of JSON (contract §6.6)
     status: int = 200
     headers: dict[str, str] = field(default_factory=dict)

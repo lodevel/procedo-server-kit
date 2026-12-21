@@ -1,4 +1,4 @@
-"""P9: writes, deletes, moves, drafts and a new bundle in one request (web_api_projects.md P9).
+"""P9: writes, deletes, moves, drafts and a new bundle in one request (contract §6.3 P9).
 
 Each change is checked against what the server holds when its turn comes, in order, and gives
 one result: ``saved`` (with the new ``version``), ``changed`` (the file is not the version it
@@ -7,7 +7,7 @@ one result: ``saved`` (with the new ``version``), ``changed`` (the file is not t
 what the server already holds (a replay) is ``saved`` and writes nothing, whatever its
 ``replaces`` says. A change after which a test folder holding a file would hold no
 ``test.json`` with a valid ``test_id``, or two tests would hold one ``test_id``, is
-``refused`` (kind ``invalid``), nothing written for it (``ids``, data_format.md §4.3): so a new
+``refused`` (kind ``invalid``), nothing written for it (``ids``, contract §5.3): so a new
 test's ``test.json`` comes before its other files and goes after them. Checked before anything
 is written, for the whole request: its form (``400``) and the bytes of every reference
 (``409 missing_files``).
@@ -17,12 +17,12 @@ hold exactly those, and its destination nothing, else ``changed`` (no ``current`
 no File) and nothing moved; a move into itself, or one that would change a file's form or make
 it a file that never travels, is ``refused``. A test folder's move carries its ``test.json``,
 so the test keeps its ``test_id``, and its releases, runs and current-run marks, all filed
-under it, stay where they are: a rename moves no evidence (§6.9). Its draft moves with it. A
-test whose last file goes is deleted: its releases, runs and marks stay under its ``test_id``,
+under it, stay where they are: a rename moves no evidence (contract §6.3). Its draft moves with it.
+A test whose last file goes is deleted: its releases, runs and marks stay under its ``test_id``,
 and its draft goes. ``drafts`` follow ``drafts.save_drafts``.
 
 A project P11 never created (the server knows it only by its evidence) is ``404``, as P2–P8
-and P10 answer it (data_format.md §5.1).
+and P10 answer it (contract §6.3).
 """
 
 from __future__ import annotations
@@ -132,7 +132,7 @@ def _parse(change: object, state: State) -> dict:
         if not text_ok and not never_travels(path):  # else refused alone
             raise bad_request(
                 f"{path!r} is not under tests/, functions/, config/ or scenarios/: it is a "
-                "reference to a storage, never text (data_format.md §2)."
+                "reference to a storage, never text (contract §2)."
             )
         extra = {key: v for key, v in change.items() if key not in CHANGE_FIELDS}
         made = text_file(change["text"], f"file {path}", "", extra)
@@ -210,7 +210,7 @@ def _refused(path: str, kind: str, message: str) -> dict:
 def _write(work: _Work, change: dict) -> dict:
     files, key, path = work.project.files, change["key"], change["path"]
     if never_travels(change["at"]):
-        message = f"{change['at']} is never a project file (data_format.md §4.2)."
+        message = f"{change['at']} is never a project file (contract §5.2)."
         return work.not_saved(_refused(path, "invalid", message), key)
     current = files.get(key)
     held = current.obj["version"] if current is not None else None
@@ -221,7 +221,7 @@ def _write(work: _Work, change: dict) -> dict:
         if current is None and work.broken("P9.changed"):
             result["current"] = None
         return work.not_saved(result, key)
-    if current is None and clashes(files, key):
+    if current is None and clashes(files, key) and not work.broken("2.10.file-and-folder"):
         message = f"{change['at']} would be a file and a folder at once."
         return work.not_saved(_refused(path, "invalid", message), key)
     spelling = current.path if current is not None else spell(files, change["at"])
@@ -310,7 +310,7 @@ def _move_refusal(work: _Work, change: dict, moving: dict) -> dict | None:
         if (crosses or never_travels(new_path)) and not work.broken("P9.move-refused"):
             message = (
                 f"Moved to {target}, {relative} would change form or become a file that never "
-                "travels (data_format.md §2, §4.2)."
+                "travels (contract §2, §5.2)."
             )
             return work.not_saved(_refused(path, "invalid", message), *keys)
     return None
@@ -328,10 +328,21 @@ def _move(work: _Work, change: dict) -> dict:
     files = {key: stored for key, stored in project.files.items() if key not in moved_keys}
     base = spell(files, target)  # the folders it lands in, as already spelled
     depth = len(source.split("/"))
+    spelled = {
+        relative: "/".join([base, *stored.path.split("/")[depth:]])
+        for relative, stored in moving.items()
+    }
+    same = all(spelled[relative] == stored.path for relative, stored in moving.items())
+    if source_key == target_key and same and not work.broken("P9.replay"):
+        return _saved(change["path"])  # spelled so already: a replay of a case-only move
+    clash = any(clashes(files, f"{target_key}/{relative}") for relative in moving)
+    if clash and not work.broken("2.10.file-and-folder"):
+        message = f"Moved to {target}, a path would be a file and a folder at once."
+        return work.not_saved(_refused(change["path"], "invalid", message), source_key, target_key)
     events = []
     for relative, stored in moving.items():
         old_key, new_key = f"{source_key}/{relative}", f"{target_key}/{relative}"
-        new_path = "/".join([base, *stored.path.split("/")[depth:]])
+        new_path = spelled[relative]
         if source_key == target_key and faults.on("2.10.move-case-respells"):
             new_path = stored.path
         files[new_key] = StoredFile(path=new_path, obj=stored.obj)
@@ -374,7 +385,7 @@ def push_changes(call: Call) -> Answer:
     project = copy.deepcopy(held)
     work = _Work(project, state.now(), state.broken)
 
-    for change in changes:  # every reference's bytes, before anything is written (§3.5)
+    for change in changes:  # every reference's bytes, before anything is written (contract §6.2)
         if change["op"] == "write" and "store_id" in change["file"]:
             what = f"file {change['at']}"
             check_form(state, project_id, change["key"], change["file"], call.parts, what)

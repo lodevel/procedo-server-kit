@@ -1,5 +1,5 @@
-"""§3.3 ``boards_registered``: on a server registering its boards, each board of a project is
-registered or not, and E4 lists exactly the registered ones (:func:`listed`).
+"""contract §3.3 ``boards_registered``: on a server registering its boards, each board of a project
+is registered or not, and E4 lists exactly the registered ones (:func:`listed`).
 
 A bench's write naming a board that is not registered (a run, E1; a report or a draft, E10; a
 board entry, E15) is ``409 unknown_board``, kind ``invalid``, nothing written (:func:`check`);

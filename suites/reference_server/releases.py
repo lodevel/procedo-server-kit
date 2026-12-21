@@ -1,6 +1,6 @@
 """Releases: list (P8), read one (P8b), release (P10), all by the test's ``test_id``.
 
-A release is filed under its test's ``test_id``, never its name (data_format.md §4.4): each id
+A release is filed under its test's ``test_id``, never its name (contract §5.4): each id
 numbers its own releases from 1, a rename moves none, a deleted test's stay under its id, and
 nothing is ever retired. P10 releases the test whose ``test.json`` holds the path's id (none:
 ``404``) and names the version of each file it releases (only those are kept: the app chooses
@@ -12,7 +12,7 @@ same_as_release``. Its documents are kept by their names in the test: a path und
 under.
 
 An importer with ``"import": true`` keeps the ``version``, ``released_at`` and ``test`` sent
-(§6.10), filed under the path's id whether or not a test holds it now; a version taken by
+(contract §6.7), filed under the path's id whether or not a test holds it now; a version taken by
 another release is ``409 changed`` (the same release again answers it). Its old documents are
 no longer the project's files, so it sends them whole, as ``documents`` (the Release's own map:
 text, or references whose bytes are parts of the same ``multipart/form-data`` request or held
@@ -77,7 +77,7 @@ def _test_id_param(call: Call) -> str:
 
 def _project_and_id(call: Call) -> tuple[Project, str]:
     """The project and the path's test id; the id's form checked first, before the project's
-    existence is looked at (§2.5)."""
+    existence is looked at (contract §2.5)."""
     if call.state.broken("2.5.malformed-test-id-400-first"):
         project = held_project(call)
         return project, _test_id_param(call)
@@ -190,7 +190,8 @@ def release(call: Call) -> Answer:
     test_key = test_holding(project, test_id)
     if test_key is None and (not importing or state.broken("import.P10")):
         raise not_found(f"No test of this project holds the test_id {test_id}.")
-    if not importing or state.broken("U1.import-exempt"):  # §6.8: with U1, one of its users
+    if not importing or state.broken("U1.import-exempt"):
+        # contract §6.8: with U1, one of its users
         offer.known_operator(state.calls, state.people, body.get("released_by"), "released_by",
                              unnamed_refused=state.unnamed_refused)  # fmt: skip
     releases = project.releases.get(test_id, [])

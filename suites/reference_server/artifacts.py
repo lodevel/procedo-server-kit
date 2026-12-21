@@ -1,12 +1,12 @@
-"""Artifacts: list (E8), read (E9), push (E10), delete and restore (E12). §4.10, §6.6.
+"""Artifacts: list (E8), read (E9), push (E10), delete and restore (E12). contract §5.10, §6.4.
 
 ``kind`` + the board + ``name`` identify one. A report or an export is never replaced: a push
 that is not its name's newest generation (the same ``sha256`` and ``info``) is the next
 ``generation``. A draft is replaced only when ``replaces`` is the held draft's ``sha256``, which
 the app computes and the server stores and answers, never computes. The first report or draft
 of a board creates the board. A report is its record (``info``, required); started with
-``report_pages`` False, the server keeps that record alone, as a server may (§5.10): the report
-is answered as a draft is, its page's ``sha256`` and no file.
+``report_pages`` False, the server keeps that record alone, as a server may (contract §5.10): the
+report is answered as a draft is, its page's ``sha256`` and no file.
 """
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ LIST_FILTERS = {
 }
 DEFAULT_LIMIT = 100
 MAX_LIMIT = 500
-# A part's Content-Type follows the name's extension: an Artifact has no mimetype (§3.3).
+# A part's Content-Type follows the name's extension: an Artifact has no mimetype (contract §6.2).
 EXTENSION_TYPES = {
     ".html": "text/html",
     ".json": "application/json",
@@ -130,7 +130,7 @@ def _slot_key(kind: str, board: tuple, name: str) -> tuple:
 
 
 def _same(held: dict, art: dict, file_only: bool = False) -> bool:
-    """The same file and the same record: what the folder storages compare (§6.6).
+    """The same file and the same record: what the folder storages compare (contract §6.4).
     (``file_only``: the file alone, a fault.)"""
     same_info = file_only or held.get("info") == art.get("info")
     return held["sha256"] == art["sha256"] and same_info
@@ -157,7 +157,7 @@ def push_artifact(call: Call) -> Answer:
         info_optional=broken("5.10.report-info-required"),
     )
     key = _slot_key(art["kind"], artifact_board(art), art["name"])
-    if art["serial"] != "" and not importing:  # a bench's write on a board (§3.3)
+    if art["serial"] != "" and not importing:  # a bench's write on a board (contract §3.3)
         offer.note(offer.BENCH_RUN)
     project = state.projects.get(project_id)
     slot = project.artifacts.get(key) if project else None
@@ -201,7 +201,7 @@ def push_artifact(call: Call) -> Answer:
     if same is None:  # a replay is never refused for its board
         _check_board(call, art, key)
     refs = [(art["sha256"], art["size"], art["store_id"])]
-    # §5.10: a server keeping a report's record alone never refuses it for its page. (The
+    # contract §5.10: a server keeping a report's record alone never refuses it for its page. (The
     # fault: kept without its page, yet refused for it.)
     refused = broken("5.10.report-page-never-refused") and art["kind"] == "report"
     page = art["kind"] != "report" or (state.report_pages and not refused)
@@ -238,7 +238,7 @@ def push_artifact(call: Call) -> Answer:
 def _push_draft(
     call: Call, project: Project | None, slot: ArtifactSlot | None, key: tuple, art: dict
 ) -> Answer:
-    """A draft: replaced only when ``replaces`` is the held draft's ``sha256`` (§6.6)."""
+    """A draft: replaced only when ``replaces`` is the held draft's ``sha256`` (contract §6.4)."""
     state = call.state
     held = slot.latest() if slot else None
     if held is not None and held.obj["sha256"] == art["sha256"]:
@@ -264,7 +264,7 @@ def _push_draft(
 
 
 def _check_board(call: Call, art: dict, key: tuple) -> None:
-    """§3.3: a bench's report or draft on a board that is not registered, ``409
+    """contract §3.3: a bench's report or draft on a board that is not registered, ``409
     unknown_board``, nothing written (an export names no board; an import is taken)."""
     state = call.state
     checked = not call.importing() or state.broken("3.3.import-any-call")  # the fault: checked
@@ -275,13 +275,13 @@ def _check_board(call: Call, art: dict, key: tuple) -> None:
 
 
 def _register_board(call: Call, art: dict, key: tuple) -> None:
-    """§3.3: an imported report's or draft's board becomes registered."""
+    """contract §3.3: an imported report's or draft's board becomes registered."""
     if art["serial"] != "" and call.importing() and not call.state.broken("3.3.import-registers"):
         registration.register(call.state, call.params["project_id"], key[1])
 
 
 def _ensure_slot(state: State, project: Project, key: tuple, art: dict) -> ArtifactSlot:
-    """The name's slot; a report's or a draft's first creates its board (§4.11)."""
+    """The name's slot; a report's or a draft's first creates its board (contract §5.11)."""
     if art["kind"] != "export" and not state.broken("5.11.board-created"):
         state.ensure_board(
             project, art["serial"], art.get("part_number"), art.get("board_revision")

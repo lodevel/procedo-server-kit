@@ -15,14 +15,13 @@ make it, once per store, before its first call.
 from __future__ import annotations
 
 import json
-import threading
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 import server_target
 import test_evidence_conformance
+from api_call_recording import recording
 from test_evidence_board_layout import PID, WHY
 from test_evidence_conformance import PROTOCOL, Storage, params, run_case
 
@@ -49,34 +48,6 @@ def _allowed(action: str) -> frozenset[str]:
     return frozenset(DISCOVERY) | (
         frozenset(mapped.calls) if mapped.calls else LOCAL_CALLS.get(action, frozenset())
     )
-
-
-def _recording(store: ApiStore, calls: list[tuple[str, str]]) -> ApiStore:
-    """``store`` noting, for each call it makes, the action of the interface it makes it for
-    (the outermost one a case called)."""
-    acting = threading.local()
-
-    def noting(action: str, method: Callable[..., Any]) -> Callable[..., Any]:
-        def call(*args: Any, **kwargs: Any) -> Any:
-            outer = getattr(acting, "name", None)
-            acting.name = outer or action
-            try:
-                return method(*args, **kwargs)
-            finally:
-                acting.name = outer
-
-        return call
-
-    for action in PROTOCOL & set(dir(store)):
-        setattr(store, action, noting(action, getattr(store, action)))
-    sent = store.io.call
-
-    def call(op: str, *args: Any, **kwargs: Any) -> Any:
-        calls.append((getattr(acting, "name", None) or "", op))
-        return sent(op, *args, **kwargs)
-
-    store.io.call = call  # type: ignore[method-assign]
-    return store
 
 
 @pytest.fixture
@@ -113,6 +84,12 @@ def api_store(base_url: str, tmp_path: Path, machine: str, **kwargs: Any) -> Api
         cache_dir=tmp_path / f"cache-{machine}",
         **kwargs,
     )
+
+
+def _recording(store: ApiStore, calls: list[tuple[str, str]]) -> ApiStore:
+    """``store`` noting, for each call it makes (a large file's alone too, B1 and B2), the
+    action of the interface it makes it for (the outermost one a case called)."""
+    return recording(store, calls, PROTOCOL & set(dir(store)))
 
 
 @pytest.fixture
@@ -158,3 +135,5 @@ def test_every_action_reads_back_as_it_went_in_over_the_api(
     run_case(case, storage, monkeypatch)
     outside = sorted({(action, op) for action, op in calls if op not in _allowed(action)})
     assert outside == [], "calls the action map does not name for these actions"
+    if case.check is test_evidence_conformance.files_over_one_mib_read_back_whole:
+        assert {"uploadBlob", "downloadBlob"} <= {op for _action, op in calls}  # alone, both ways

@@ -1,4 +1,4 @@
-"""Large files on the ``api`` storage, one per request (data_format.md §3.4b, B1 and B2).
+"""Large files on the ``api`` storage, one per request (contract §6.6, B1 and B2).
 
 ``POST /storages/{store_id}/blobs/{owner}/{sha256}`` (B1) takes a file's bytes as the whole
 body, ``application/octet-stream``: ``saved``, or ``already`` when the owner holds them; a body
@@ -6,8 +6,8 @@ whose hash is not the path's is ``422 digest_mismatch``. ``GET`` on the same pat
 the bytes, honouring one ``Range`` so a broken download resumes where it stopped (``206``;
 ``416`` past the end; several ranges, or one this server cannot read, answer the whole file).
 
-The owner is a ``project_id`` or ``library``, as in a storage's layout (§3.2): a blob is its
-owner's, so B2 never reads another project's bytes, and B1 keeps the bytes where the write
+The owner is a ``project_id`` or ``library``, as in a storage's layout (contract §7.2): a blob is
+its owner's, so B2 never reads another project's bytes, and B1 keeps the bytes where the write
 that references them looks. Only an ``api`` storage: another is the app's to reach (``400``),
 an unknown one ``404``. B1 is limited by ``limits.max_file_bytes``, never by
 ``max_upload_bytes`` (the JSON requests'). A file over 1 MiB never rides as a part: the HTTP
@@ -26,7 +26,7 @@ from .errors import ApiError, bad_request, forbidden, not_found
 from .multipart import MAX_PART_BYTES
 from .validate import PROJECT_ID, SHA_HEX
 
-# Who may upload, by owner: whoever writes what references the file (data_format.md §5.2).
+# Who may upload, by owner: whoever writes what references the file (contract §6.1).
 UPLOADERS = {
     "project": frozenset({"bench", "importer"}),
     LIBRARY: frozenset({"bench", "publisher"}),
@@ -35,7 +35,7 @@ UPLOADERS = {
 
 def _blob(call: Call) -> tuple[int, str, str]:
     """The path's storage, owner and sha256 (bare hex), by their form alone: ``(store_id, owner,
-    sha256)``. Their form is checked before the login's roles and the storage (§2.13)."""
+    sha256)``. Their form is checked before the login's roles and the storage (contract §2.13)."""
     text = call.params["store_id"]
     if not text.isdigit():
         raise bad_request("store_id is an integer.")
@@ -52,7 +52,7 @@ def _blob(call: Call) -> tuple[int, str, str]:
 
 def _api_storage(call: Call, store_id: int) -> None:
     """The path's storage is held (else ``404``) and is the server's own (``api``, else
-    ``400``: the app reaches another directly, §3.2)."""
+    ``400``: the app reaches another directly, contract §7)."""
     storage = call.state.storage_of(store_id)
     if storage is None and call.state.broken("B1.api-storage-only"):
         raise bad_request(f"No storage {store_id}.")  # the fault: 400, not 404
@@ -60,7 +60,8 @@ def _api_storage(call: Call, store_id: int) -> None:
         raise not_found(f"No storage {store_id}.")
     if storage["backend"] != "api" and not call.state.broken("B1.api-storage-only"):
         raise bad_request(
-            f"Storage {store_id} is not the server's own (api): the app reaches it directly (§3.2)."
+            f"Storage {store_id} is not the server's own (api): the app reaches it directly "
+            "(contract §7)."
         )
 
 
@@ -91,7 +92,7 @@ def upload(call: Call) -> Answer:
             details={"part": f"sha256:{sha}"},
         )
     held = call.state.blobs.check(owner, sha, len(data)) is None
-    if not held:  # absent, or damaged: the bytes sent replace it (§3.5)
+    if not held:  # absent, or damaged: the bytes sent replace it (contract §6.2)
         call.state.blobs.put(owner, sha, data)
     status = "already" if held and not call.state.broken("B1.already") else "saved"
     return Answer({"status": status, "version": f"sha256:{sha}", "size": len(data)})

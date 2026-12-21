@@ -1,4 +1,5 @@
-"""Entries, never replaced: a run's annotation (E7, §6.5) and a board's lot and fields (E15, §6.8).
+"""Entries, never replaced: a run's annotation (E7, contract §6.4) and a board's lot and fields
+(E15, contract §6.4).
 
 Each entry is added to its history, in the order received, and never changed. Its slot is its
 kind and its key (an annotation's) or its name, compared exactly (a board field's). Which entry
@@ -19,7 +20,7 @@ from .state import State
 from .validate import drop_nulls, is_time
 
 ANSWER_FIELDS = ("current", "received_at", "import")
-NULL_VALUES = ("text", "value", "replaces")  # null is itself a value (§2)
+NULL_VALUES = ("text", "value", "replaces")  # null is itself a value (contract §2.2)
 
 
 def annotation_group(entry: dict) -> tuple:
@@ -44,7 +45,7 @@ def board_group_folded(entry: dict) -> tuple:
 def current_entries(
     history: list[dict], group_of: Callable[[dict], tuple], *, last_wins: bool = False
 ) -> dict[tuple, dict]:
-    """Each slot's current entry, by the rule of §6.5 applied in the order received
+    """Each slot's current entry, by the rule of contract §5.9 applied in the order received
     (``last_wins``: each slot's last entry received, a fault)."""
     current: dict[tuple, dict] = {}
     for entry in history:
@@ -65,7 +66,7 @@ def entries_answer(
 
 
 def check_received(entries: list[dict], *, importing: bool) -> None:
-    """An import's ``received_at``, checked before anything is written (§6.10)."""
+    """An import's ``received_at``, checked before anything is written (contract §6.7)."""
     if importing:
         for sent in entries:
             received = sent.get("received_at")
@@ -83,8 +84,8 @@ def add_entries(
 ) -> list[dict]:
     """Append each entry to ``history``; answer one result per entry, in order.
 
-    An import keeps each entry's ``received_at``, or leaves it without one (§6.10); the caller
-    checked it first (``check_received``).
+    An import keeps each entry's ``received_at``, or leaves it without one (contract §6.7); the
+    caller checked it first (``check_received``).
     """
     held = {entry["entry_id"] for entry in history}
     results = []
@@ -115,7 +116,7 @@ def add_entries(
 
 
 def annotation_data(entries: list[dict], *, at_received: bool = False) -> dict:
-    """The run file's own form of what is current (§4.9, ``data``); ``at_received``: each
+    """The run file's own form of what is current (contract §5.9, ``data``); ``at_received``: each
     entry's ``received_at`` as its ``at``, a fault."""
     data: dict = {
         "version": "2.0",
@@ -142,7 +143,7 @@ def annotation_data(entries: list[dict], *, at_received: bool = False) -> dict:
 
 
 def board_values(entries: list[dict], *, last_lot: bool = False) -> tuple[str | None, dict]:
-    """A board's lot and details, from its current entries (§4.11); ``last_lot``: the last
+    """A board's lot and details, from its current entries (contract §5.11); ``last_lot``: the last
     lot entry received, a fault."""
     current = current_entries(entries, board_group)
     lot_entry = current.get(("lot",))

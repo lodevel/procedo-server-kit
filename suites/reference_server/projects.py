@@ -1,8 +1,8 @@
 """Projects: list (P1), open (P2, P2b), what changed since a token (P3), create (P11).
 
-A project P11 created is *held*: the server keeps its files, bundle and releases (§4.2), the
-releases by their test's ``test_id`` (§4.4). P11 checks the project whole against the two
-rules of a test's id (``ids``): one that breaks either is ``400``, nothing kept. A project the
+A project P11 created is *held*: the server keeps its files, bundle and releases (contract §5.2),
+the releases by their test's ``test_id`` (contract §5.4). P11 checks the project whole against the
+two rules of a test's id (``ids``): one that breaks either is ``400``, nothing kept. A project the
 server knows only by its evidence (a run, a report pushed to its id) is not listed
 and does not open (``404``): its files live elsewhere, and an empty project would read as every
 file deleted.
@@ -72,7 +72,7 @@ BUNDLE_FIELDS = ("bundle_id", "bundle_version", "bundle_sha256", "archive")
 
 
 def token_of(state: State, project: Project) -> str:
-    """The project's change token; ``""`` on a server that does not offer P3 (§6.3, P2)."""
+    """The project's change token; ``""`` on a server that does not offer P3 (contract §6.3, P2)."""
     if "P3" not in state.calls and not state.broken("P2.token-empty-without-P3"):
         return ""
     return f"{state.token_prefix}.{project.token}"
@@ -157,7 +157,8 @@ def releases_changed(test_id: str) -> tuple:
 
 
 def project_missing(state: State, project: Project, files: list[StoredFile], bundle: bool) -> dict:
-    """``missing`` of a Project or a ProjectChanges: its files by path, the bundle as ``bundle/``."""
+    """``missing`` of a Project or a ProjectChanges: its files by path, the bundle as
+    ``bundle/``."""
     items = [(stored.path, stored.obj) for stored in files]
     if bundle and project.bundle is not None:
         items.append(("bundle/", project.bundle["archive"]))
@@ -246,7 +247,7 @@ def read_project(call: Call) -> Answer:
     """P2 (the whole project), P3 (``since``) and their twin P2b, + the parts not in ``have``."""
     state = call.state
     if call.is_read_twin() and call.json().get("since") is not None:
-        offer.refuse_unoffered(state.calls, "P3")  # P2b with since is P3's twin (§6.1)
+        offer.refuse_unoffered(state.calls, "P3")  # P2b with since is P3's twin (contract §6.1)
         offer.note("P3")
     project = held_project(call)
     if call.is_read_twin():
@@ -273,7 +274,7 @@ def read_project(call: Call) -> Answer:
 
 
 def check_bundle(bundle: object, where: str) -> dict:
-    """A Bundle as sent (§4.2): its id and version, and its archive, a reference."""
+    """A Bundle as sent (contract §5.2): its id and version, and its archive, a reference."""
     if not isinstance(bundle, dict):
         raise bad_request(f"The {where} must be a Bundle object.")
     req_str(bundle, "bundle_id", where, empty=False)
@@ -332,15 +333,16 @@ def create_project(call: Call) -> Answer:
     for raw_path, raw in sent.items():
         path = check_path(raw_path, "A file's path", names=not state.broken("2.10.path-names-400"))
         key = name_key(path)
-        if key in files:
+        if key in files and not state.broken("2.10.file-and-folder"):
             raise bad_request(f"The files name {path!r} twice (paths compare by case folding).")
         if never_travels(path):
-            raise bad_request(f"{path!r} is never a project file (data_format.md §4.2).")
+            raise bad_request(f"{path!r} is never a project file (contract §5.2).")
         obj = check_file(raw, f"file {path}", text_ok=is_text_path(key))
         obj["mtime"] = now
         files[key] = StoredFile(path=path, obj=obj)
     for key, stored in files.items():
-        if clashes({other: f for other, f in files.items() if other != key}, key):
+        others = {other: f for other, f in files.items() if other != key}
+        if clashes(others, key) and not state.broken("2.10.file-and-folder"):
             raise bad_request(f"{stored.path!r} is a file and a folder at once.")
     problem = id_problem(files)
     if problem is not None and state.broken("5.3.test-id-rules-p11"):

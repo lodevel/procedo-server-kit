@@ -1,8 +1,9 @@
 """Boards: list (E4), a board's results (E5), its lot and fields (E15).
 
-A board is its part number, revision and serial (§4.11); the board with neither of the first
-two is the "no part number" group, where a project that made both optional writes. A board comes
-into being with its first run (E1), entry (E15) or report or draft (E10), and is never removed.
+A board is its part number, revision and serial (contract §5.11); the board with neither of the
+first two is the "no part number" group, where a project that made both optional writes. A board
+comes into being with its first run (E1), entry (E15) or report or draft (E10), and is never
+removed.
 """
 
 from __future__ import annotations
@@ -81,7 +82,8 @@ def list_boards(call: Call) -> Answer:
         run_boards = {run.board_key for run in project.runs.values()}
         for key in sorted(project.boards, key=order):
             if not registration.listed(state, project.project_id, key):
-                continue  # §3.3: on a server registering its boards, the registered ones only
+                # contract §3.3: on a server registering its boards, the registered ones only
+                continue
             if key not in run_boards and state.broken("E4.registered-listed"):
                 continue  # the fault: a board no run was pushed to is not listed
             if by_part and key[0] != part:
@@ -98,7 +100,7 @@ def _spelled(board: Board) -> tuple:
 
 
 def board_results(call: Call) -> Answer:
-    """E5: the board with its entries, then per test id its pointer and runs (§6.3)."""
+    """E5: the board with its entries, then per test id its pointer and runs (contract §6.4)."""
     state = call.state
     if call.is_read_twin():  # the board stays in the query; only have and include in the body
         extra = sorted(set(call.json()) - {"have", "include"})
@@ -162,7 +164,7 @@ def board_results(call: Call) -> Answer:
 
 
 def save_entries(call: Call) -> Answer:
-    """E15: add lot or field entries to a board; it is created when new (§6.8)."""
+    """E15: add lot or field entries to a board; it is created when new (contract §6.4)."""
     state, body = call.state, call.json()
     part_number, revision = call.board_address()
     serial = check_board_name(call.params["serial"], "serial")
@@ -173,7 +175,7 @@ def save_entries(call: Call) -> Answer:
     key = board_key(part_number, revision, serial)
     if not importing:
         offer.note(offer.BENCH_RUN)
-    # §3.3: a bench's entry on a board that is not registered is refused, never an import's
+    # contract §3.3: a bench's entry on a board that is not registered is refused, never an import's
     if not importing or state.broken("3.3.import-any-call"):  # the fault: an import checked
         let_through = state.broken("E15.unknown-board")
         registration.check(state, project_id, key, serial, let_through=let_through)

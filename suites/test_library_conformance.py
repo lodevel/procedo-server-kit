@@ -22,11 +22,11 @@ from typing import Any
 
 import pytest
 import server_target
+from api_call_recording import recording
 from test_project_conformance import (  # noqa: F401  (reference: a fixture)
     api_session,
     noise,
     outside_the_map,
-    recording,
     reference,
 )
 

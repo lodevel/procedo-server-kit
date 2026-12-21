@@ -582,12 +582,14 @@ def _default_value(f: dict) -> Any:
     if t == LIST:
         card = f.get("cardinality", {"mode": "growable"})
         if card.get("mode") == "fixed":
-            return [_item_default(f["item"]) for _ in range(int(card["count"]))]
+            return [item_default(f["item"]) for _ in range(int(card["count"]))]
         return []
     return ""
 
 
-def _item_default(item: dict) -> Any:
+def item_default(item: dict) -> Any:
+    """A new row of a list whose items are *item*: its texts as they are made
+    (:func:`initial_value`)."""
     if item.get("type", SCALAR) == RECORD:
         return {s["key"]: initial_value(s) for s in item["fields"]}
     return ""

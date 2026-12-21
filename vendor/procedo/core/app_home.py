@@ -11,7 +11,16 @@ from procedo.core.app_identity import local_data_dir
 
 _INSTALL_MARKER = ".procedo-install"
 
-_SHARED_HELP = frozenset({"report_keywords.md", "report_tools.md", "word_export_keywords.md"})
+_SHARED_HELP = frozenset(
+    {
+        "report_keywords.md",
+        "report_tools.md",
+        "servers.md",
+        "word_export_keywords.md",
+        "wizards.md",
+        "authoring-a-skill.md",
+    }
+)
 
 
 def root() -> Path:

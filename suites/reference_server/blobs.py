@@ -1,9 +1,9 @@
-"""The ``api`` storage's bytes: one blob per sha256, in a temp folder (data_format.md §3.3).
+"""The ``api`` storage's bytes: one blob per sha256, in a temp folder (contract §6.2).
 
-Laid out as §3.2 lays out the other storages, ``<root>/<project_id>/<sha[0:2]>/<sha256>``: a
-blob belongs to the project it was sent to (§3.5 "it sent it before to this project"), a file
-uploaded alone (§3.4b) included, since its call names its owner. A library archive sits under
-``library``.
+Laid out as contract §7.2 lays out the other storages, ``<root>/<project_id>/<sha[0:2]>/<sha256>``:
+a blob belongs to the project it was sent to (contract §6.2 "it sent it before to this project"), a
+file uploaded alone (contract §6.6) included, since its call names its owner. A library archive sits
+under ``library``.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import os
 import secrets
 from pathlib import Path
 
-LIBRARY = "library"  # library archives belong to no project (§3.2)
+LIBRARY = "library"  # library archives belong to no project (contract §7.2)
 
 
 class BlobStore:
@@ -49,7 +49,7 @@ class BlobStore:
         return None
 
     def put(self, project_id: str, sha: str, data: bytes) -> None:
-        """Write ``<sha>.<writer>.part``, then rename it to ``<sha>`` (§3.2, Upload)."""
+        """Write ``<sha>.<writer>.part``, then rename it to ``<sha>`` (contract §7.2, Upload)."""
         target = self.path(project_id, sha)
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary = target.with_name(f"{sha}.{secrets.token_hex(4)}.part")

@@ -1,4 +1,4 @@
-"""The library: list (L1), read one version (L2), publish one (L3). data_format.md §4.16, §5.3.
+"""The library: list (L1), read one version (L2), publish one (L3). contract §5.16, §6.5.
 
 A version is ``<id>@<version>`` within its kind, compared exactly (as the app's library
 compares them), created once: published again with the same ``content_sha256`` it is
@@ -6,7 +6,7 @@ compares them), created once: published again with the same ``content_sha256`` i
 (``details.content_sha256`` the stored one). One that differs from a held one of its kind only
 by case is ``409 exists``: a PC's library folder (``<id>/<version>/`` on a Windows disk) could
 not hold both. Its archive is a reference to a storage, its ``api`` bytes kept under
-``library`` in place of a project (§3.2); one the server cannot give is in ``missing``
+``library`` in place of a project (contract §7.2); one the server cannot give is in ``missing``
 (``archive``). ``contains_code`` is the publisher's word, never checked against the archive
 (the server opens no archive), except that a ``capability``, ``wizard``, ``tool``,
 ``package`` or ``report_tool`` always holds code, so one sent with ``false`` is refused; an item

@@ -1,4 +1,4 @@
-"""A project's files (data_format.md §2, §4.1, §4.2): their paths, the text rule, their parts.
+"""A project's files (contract §2, §5.1, §5.2): their paths, the text rule, their parts.
 
 A path is the file's ``/`` path in the project folder. Paths compare as names do (NFC, then
 case folding), and a new file takes the spelling of the folders it lands in, the first met, as
@@ -13,7 +13,7 @@ two folders that travel as objects of their own: ``bundle/`` (the Bundle) and ``
 imports), so the server refuses exactly what the app's sync leaves out, a name added there
 included.
 
-The text rule (§2) depends on the path and the bytes only: a file under ``tests/``,
+The text rule (contract §2.9) depends on the path and the bytes only: a file under ``tests/``,
 ``functions/``, ``config/`` or ``scenarios/`` that is valid UTF-8 travels as ``text``; every
 other file is a reference to a storage (``store_id``), its bytes a part of the same body when
 the storage is ``api``. A reference there whose ``api`` bytes are UTF-8 is refused: the server
@@ -78,21 +78,22 @@ def check_path(value: object, what: str, *, folder: bool = False, names: bool = 
 
 
 def is_text_path(key: str) -> bool:
-    """Under one of the four folders whose UTF-8 files travel as text (§2)."""
+    """Under one of the four folders whose UTF-8 files travel as text (contract §2.9)."""
     return "/" in key and key.split("/", 1)[0] in TEXT_FOLDERS
 
 
 def never_travels(path: str) -> bool:
-    """The path, as spelled, is not a project file (§4.2): under ``bundle/`` or ``releases/``,
-    or one the app's sync never carries (its names compared exactly, as the sync compares
-    them)."""
+    """The path, as spelled, is not a project file (contract §5.2): under ``bundle/`` or
+    ``releases/``, or one the app's sync never carries (its names compared exactly, as the sync
+    compares them)."""
     if faults.on("2.4.exact-exceptions"):  # the fault: the names compared by case folding
         path = path.casefold()
     return path.split("/", 1)[0] in OBJECT_DIRS or bool(exclusion(path))
 
 
 def spell(files: dict[str, StoredFile], path: str) -> str:
-    """The spelling a new file takes: the folders it lands in as already spelled (§2)."""
+    """The spelling a new file takes: the folders it lands in as already spelled (contract
+    §2.10)."""
     folders: dict[str, str] = {}
     for stored in files.values():
         segments = stored.path.split("/")
@@ -163,8 +164,8 @@ def text_file(text: str, what: str, mtime: str, extra: dict | None = None) -> di
 
 
 def check_file(obj: object, what: str, *, text_ok: bool) -> dict:
-    """A File as sent (§4.1): its ``version``, ``size`` and ``text`` or ``store_id``, one of the
-    two. A text's version and size must be its UTF-8 bytes'. Returns it without ``mtime``."""
+    """A File as sent (contract §5.1): its ``version``, ``size`` and ``text`` or ``store_id``, one
+    of the two. A text's version and size must be its UTF-8 bytes'. Returns it without ``mtime``."""
     if not isinstance(obj, dict):
         raise bad_request(f"The {what} must be a File object.")
     version = version_hex(obj.get("version"), f"The {what}'s version")
@@ -175,7 +176,7 @@ def check_file(obj: object, what: str, *, text_ok: bool) -> dict:
     if text is not None:
         if not text_ok and not faults.on("2.9.wrong-form-400"):
             raise bad_request(
-                f"The {what} is not a text document (data_format.md §2): it is a reference "
+                f"The {what} is not a text document (contract §2): it is a reference "
                 "to a storage, with its store_id."
             )
         if not isinstance(text, str):
@@ -199,8 +200,8 @@ def ref_of(obj: dict) -> tuple[str, int, int]:
 def check_form(
     state: State, owner: str, key: str, obj: dict, parts: dict[str, bytes], what: str
 ) -> None:
-    """§2: under the text folders a UTF-8 file travels as text, so a reference there whose bytes
-    this server holds (a part, an ``api`` blob) and finds UTF-8 is refused."""
+    """contract §2.9: under the text folders a UTF-8 file travels as text, so a reference there
+    whose bytes this server holds (a part, an ``api`` blob) and finds UTF-8 is refused."""
     if obj.get("store_id") is None or not is_text_path(key):
         return
     storage = state.storage_of(obj["store_id"])
@@ -213,13 +214,13 @@ def check_form(
     if data is not None and is_utf8(data):
         raise bad_request(
             f"The {what} is valid UTF-8 under {key.split('/', 1)[0]}/: it travels as text "
-            "(data_format.md §2)."
+            "(contract §2)."
         )
 
 
 def missing_of(state: State, owner: str, items: list[tuple[str, dict]]) -> dict[str, str]:
     """The ``api``-stored files the server cannot give, by name: ``not_found`` or ``damaged``
-    (rule 11; §4.1). A large file counts as one a part would carry."""
+    (contract §2.1 rule 11; contract §5.1). A large file counts as one a part would carry."""
     missing: dict[str, str] = {}
     if state.broken("6.2.small-without-part-missing"):
         return missing

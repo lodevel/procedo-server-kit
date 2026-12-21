@@ -1,4 +1,4 @@
-"""A test's draft, as P9 and P11 send them (data_format.md §4.3).
+"""A test's draft, as P9 and P11 send them (contract §5.3).
 
 A test's draft is what the client that last changed its files sent (the server never computes
 a fingerprint), with the test's ``test_id``. It is kept when the test exists after the request,

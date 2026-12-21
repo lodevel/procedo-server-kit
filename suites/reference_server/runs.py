@@ -3,10 +3,10 @@
 A run is written once (rule 7). Its JSON is kept as sent, less the answer fields and its
 ``null`` fields; every read adds the answer fields back: ``project_id``, ``pushed_at``,
 ``current``, ``annotation``, ``missing`` and the ``deleted_*`` fields. Its board is answered
-with the first spelling met, in NFC (§2). It is filed under its ``test_id``, never its name:
-its ``test`` is a record of the name it ran under, kept as sent (NFC), and no rename is
-followed (§4.5, §6.9). A purged run's ``run_id`` is kept: a push of it is refused (§6.1,
-§6.7).
+with the first spelling met, in NFC (contract §2.4). It is filed under its ``test_id``, never its
+name: its ``test`` is a record of the name it ran under, kept as sent (NFC), and no rename is
+followed (contract §5.5, §6.3). A purged run's ``run_id`` is kept: a push of it is refused (contract
+§6.4).
 """
 
 from __future__ import annotations
@@ -148,7 +148,7 @@ def find_run(call: Call) -> tuple[Project, StoredRun]:
 
 
 def _stored_run(run: dict) -> dict:
-    """The Run as kept: less the answer fields, and less every ``null`` field (§2)."""
+    """The Run as kept: less the answer fields, and less every ``null`` field (contract §2.2)."""
     obj = drop_nulls(
         {key: copy.deepcopy(value) for key, value in run.items() if key not in RUN_ANSWER_FIELDS}
     )
@@ -173,7 +173,7 @@ def push_run(call: Call) -> Answer:
     if run.get("project_id") not in (None, project_id) and not broken("E1.project-id-match"):
         raise bad_request("The run's project_id is not the path's.")
     if not call.importing():  # a well-formed bench's run: what a server registering its
-        offer.note(offer.BENCH_RUN)  # boards may refuse (§3.3)
+        offer.note(offer.BENCH_RUN)  # boards may refuse (contract §3.3)
     keeps_sent = importing or faults.on("2.2.answer-fields-ignored")
     pushed_at = (opt_time(run, "pushed_at", "run") if keeps_sent else None) or state.now()
     if importing and broken("import.role-and-flag"):
@@ -199,7 +199,7 @@ def push_run(call: Call) -> Answer:
             kind="corrupt",
             run_id=run_id,
         )
-    # §6.8, §3.3: a replay is already, an import a record: neither is checked
+    # contract §6.8, §3.3: a replay is already, an import a record: neither is checked
     imported = importing and not broken("U1.import-exempt")
     if (held is None and not imported) or broken("U1.operator-exempt"):
         offer.known_operator(state.calls, state.people, run.get("operator"), "operator",
@@ -220,7 +220,7 @@ def push_run(call: Call) -> Answer:
 
     referenced_again(state, project_id, refs)
     project, stored = _store_new(call, run, raw_sha, pushed_at)
-    if importing:  # an imported run's board is one of the server's (§3.3)
+    if importing:  # an imported run's board is one of the server's (contract §3.3)
         registration.register(state, project_id, stored.board_key)
     state.seen_bench(run["machine_id"], run.get("station_id"))
     if importing and broken("import.bench-seen-not-imported"):
@@ -232,7 +232,8 @@ def push_run(call: Call) -> Answer:
         stopped = not stored.obj["complete"]
         if broken("import.E1-no-pointer") or (broken("5.13.incomplete-never-current") and stopped):
             apply_pointer_rule(state, project, stored)
-    elif not broken("import.E1-rule-without-E6"):  # imported, no E6: the server picks (§6.7)
+    elif not broken("import.E1-rule-without-E6"):
+        # imported, no E6: the server picks (contract §6.7)
         apply_pointer_rule(state, project, stored, tie_to_greater=True)
     result = _push_result("saved", project, stored, run if broken("E1.answer") else None)
     if faults.on("2.4.case-first-spelling"):
@@ -241,8 +242,9 @@ def push_run(call: Call) -> Answer:
 
 
 def _registered_board(state: State, project: Project | None, run: dict) -> None:
-    """§3.3 ``boards_registered``: a run on a board that is not registered is ``409
-    unknown_board``, kind ``invalid``, one of the server's own codes (§4.3; ``registration``)."""
+    """contract §3.3 ``boards_registered``: a run on a board that is not registered is ``409
+    unknown_board``, kind ``invalid``, one of the server's own codes (contract §4.3;
+    ``registration``)."""
     project_id = project.project_id if project is not None else ""
     key = board_key(run.get("part_number"), run.get("board_revision"), run["serial"])
     registration.check(
@@ -328,7 +330,8 @@ def save_annotation(call: Call) -> Answer:
 
 
 def manager_or_import(call: Call, *, allow_import: bool) -> bool:
-    """A manager's login; or, for a delete, an importer replaying one (§6.10). Returns importing."""
+    """A manager's login; or, for a delete, an importer replaying one (contract §6.7). Returns
+    importing."""
     importing = allow_import and call.importing()
     if "manager" not in call.user.roles and not importing:
         raise not_a_manager()
@@ -337,8 +340,8 @@ def manager_or_import(call: Call, *, allow_import: bool) -> bool:
 
 def deletion(call: Call, importing: bool) -> dict:
     """The deleted_* fields of a delete (E11, E12); refused without a reason. The bench's
-    ``station`` and the name typed (``deleted_by_name``) are kept as sent, when sent (§6.7);
-    ``deleted_by`` is the login."""
+    ``station`` and the name typed (``deleted_by_name``) are kept as sent, when sent (contract
+    §6.7); ``deleted_by`` is the login."""
     body = call.json()
     machine_id = req_pattern(body, "machine_id", "request", MACHINE_ID, "8 lower-case hex digits")
     broken = call.state.broken
@@ -357,7 +360,8 @@ def deletion(call: Call, importing: bool) -> dict:
     for sent, kept in (("station", "deleted_station"), ("deleted_by_name", "deleted_by_name")):
         if body.get(sent) == "" and broken("E11.never-empty-strings"):
             continue  # a "" taken as "not known", the delete made: the fault
-        value = opt_str(body, sent, "delete", empty=False)  # "" is never "not known" (§2.2)
+        # "" is never "not known" (contract §2.2)
+        value = opt_str(body, sent, "delete", empty=False)
         if value is not None:
             fields[kept] = value
     if broken("5.5.deleted-by-login") and isinstance(body.get("deleted_by"), str):
@@ -416,7 +420,7 @@ def restore_run(call: Call) -> Answer:
         run.deleted = None
         if was_current and call.state.broken("E11.restore-stays-history"):
             project.pointers.pop((run.board_key, run.test_id), None)
-        if was_current:  # current again by the pointer rule (§6.7), no special case
+        if was_current:  # current again by the pointer rule (contract §5.13), no special case
             pointer = apply_pointer_rule(call.state, project, run, machine_id)
             if pointer is not None:
                 answer["pointer"] = pointer

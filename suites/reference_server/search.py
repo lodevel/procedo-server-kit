@@ -1,4 +1,4 @@
-"""E2: search runs, across projects when ``project_id`` is absent (data_format.md §6.2); E16:
+"""E2: search runs, across projects when ``project_id`` is absent (contract §6.4); E16:
 the operators a project's runs recorded; E17: the readings the runs of one test recorded.
 
 Every filter the contract names is served; any other parameter is refused with ``400
@@ -67,8 +67,8 @@ def _number(text: str | None, name: str) -> float | None:
 
 
 def _order(a: list, b: list, projects_down: bool = False) -> int:
-    """``[run_id, project_id]``: ``run_id`` descending, then ``project_id`` ascending (§6.2);
-    descending with ``projects_down``, a fault."""
+    """``[run_id, project_id]``: ``run_id`` descending, then ``project_id`` ascending (contract
+    §6.4); descending with ``projects_down``, a fault."""
     if a[0] != b[0]:
         return -1 if a[0] > b[0] else 1
     step = (a[1] > b[1]) - (a[1] < b[1])

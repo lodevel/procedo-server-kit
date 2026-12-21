@@ -10,7 +10,8 @@ the calls :data:`evidence_actions.ACTIONS` names for it, and through no other:
   recognised. A comment, an override or a board's lot made with the server in reach is saved
   at once (E7, E15), as on a folder.
 * **Reads** are E4 (the boards), E5 (one board: its tests' pointers, their runs, its lot and
-  fields), E3 (one run, its files as parts) and E8/E9 (artifacts and their generations). A
+  fields), E3 (one run, its files as parts; one over 1 MiB read alone, B2) and E8/E9
+  (artifacts and their generations, a file over 1 MiB likewise). A
   run read or opened is placed in the per-machine cache (:mod:`evidence_api_cache`), and the
   next read states what it holds (``have``), so its bytes travel once.
 * **A manager's actions** (delete, restore, purge: E11–E13) go with a manager's login when
@@ -48,6 +49,7 @@ from pathlib import Path
 from typing import Any
 
 from . import evidence_api_cache, evidence_artifact_generations, evidence_outbox, server_certificate
+from .api_session import ApiSession
 from .evidence_api_cache import (
     forget_artifact,
     held,
@@ -61,11 +63,6 @@ from .evidence_api_http import (
     Answer,
     ApiEndpoint,
     ApiError,
-    ApiWire,
-    active_store,
-    boards_registered,
-    offered_calls,
-    require_json_api,
     version,
 )
 from .evidence_api_push import (
@@ -84,6 +81,7 @@ from .evidence_api_search import runs as search_runs
 from .evidence_board import board_of, segments
 from .evidence_index import info_of_report
 from .evidence_local_staging import LocalStaging
+from .evidence_missing import NOT_FOUND
 from .evidence_remote_cache import default_cache_dir
 from .evidence_shared_layout import check_new_key
 from .evidence_shared_manifest import annotation_of
@@ -106,6 +104,7 @@ from .evidence_store import (
 from .evidence_store_api_search import ApiSearch
 from .evidence_store_fs import _format_mtime
 from .evidence_trash import RETENTION_DAYS, Deletion, TrashItem, require_reason
+from .project_api_blobs import ApiBlobs
 
 _ARTIFACT_KINDS = ("report", "export", "draft")
 #: ``ctx.memo`` slots: one board's E5 answer, one run's E3 answer and its cached folder.
@@ -194,8 +193,11 @@ class ApiStore(ApiSearch, ApiEntry, LocalStaging):
         gives a manager's token at the moment of a delete, restore or purge (``None``: the
         store's own login, which then needs the manager role)."""
         self.endpoint = endpoint
-        self.io = ApiWire(endpoint, credentials)
+        self.session = ApiSession(endpoint, credentials)
+        self.io = self.session.wire
         self.cache_dir = Path(cache_dir) if cache_dir else default_cache_dir()
+        #: A file too large to ride as a part, sent and read alone (B1, B2).
+        self.blobs = ApiBlobs(self.session, self._server_cache() / "blobs")
         self.seen = Seen()
         self._manager = manager
         self._ready_checked = False
@@ -205,7 +207,6 @@ class ApiStore(ApiSearch, ApiEntry, LocalStaging):
         self.calls: frozenset[str] = frozenset()
         #: Whether it registers its boards itself (``/info``'s ``boards_registered``, §3.3).
         self.boards_registered = False
-        self._store_id: int | None = None
         #: How many files of the last evidence move onto this store reached it (what a move
         #: that failed midway tells the user stays there unused).
         self.files_landed = 0
@@ -258,29 +259,23 @@ class ApiStore(ApiSearch, ApiEntry, LocalStaging):
         return self._call(op, "POST", *segments, body=body, token=token)
 
     def _ready(self) -> None:
-        """``/info`` once: a server that does not serve the API's major version this app
-        speaks is refused rather than read as empty. Its retention period
-        (``limits.retention_days``) dates what its trash lists; one that is not a positive
-        number of days is the contract's 90 (§6.7)."""
+        """``/info`` once (:meth:`ApiSession.ready`): a server that does not serve the API's
+        major version this app speaks is refused rather than read as empty. Its retention
+        period (``limits.retention_days``) dates what its trash lists; one that is not a
+        positive number of days is the contract's 90 (§6.7)."""
         if self._ready_checked:
             return
-        info = require_json_api(self.io.info())
-        limits = info.get("limits") if isinstance(info.get("limits"), dict) else {}
-        days = limits.get("retention_days")
-        positive = isinstance(days, int) and not isinstance(days, bool) and days > 0
-        self.retention_days = days if positive else RETENTION_DAYS
-        self.calls = offered_calls(info)
-        self.boards_registered = boards_registered(info)
+        self.session.ready()
+        self.retention_days = self.session.limit("retention_days") or RETENTION_DAYS
+        self.calls = self.session.offered()
+        self.boards_registered = self.session.boards_registered()
         self._ready_checked = True
 
     def _storage(self) -> int:
         """The storage new files go to (§3.1, ``listStorages``), read once. Only the server
         itself (``api``) is written yet: another backend is the BlobStore interface's, not
         built, so the push stops and the entries wait."""
-        if self._store_id is None:
-            storages = self._call("listStorages", "GET", "storages").data.get("storages") or []
-            self._store_id = active_store(storages)
-        return self._store_id
+        return self.session.store_id()
 
     # -- the outbox: each entry by its call --------------------------------------------
 
@@ -289,13 +284,13 @@ class ApiStore(ApiSearch, ApiEntry, LocalStaging):
         with self._op(ctx):
             self._ready()
             if evidence_outbox._is_artifact(e):
-                push_artifact(self.io, self.seen, e, payload, self._storage())
+                push_artifact(self.blobs, self.seen, e, payload, self._storage())
             elif evidence_outbox._is_annotation(e):
                 save_annotation(self.io, e, evidence_outbox._annotation_entries(e))
             elif evidence_outbox._is_board(e):
                 save_board_entries(self.io, e["project_id"], e["serial"], e["entries"])
             else:
-                push_run(self.io, self.seen, e, payload, self._storage())
+                push_run(self.blobs, self.seen, e, payload, self._storage())
 
     # -- boards and runs ---------------------------------------------------------------
 
@@ -418,12 +413,38 @@ class ApiStore(ApiSearch, ApiEntry, LocalStaging):
                 )
             run = answer.data
             if not run.get("deleted_at"):
-                place_run(local, run, answer.parts)
+                place_run(local, *self._with_alone(project_id, run, have, answer.parts))
                 self.seen.hold(project_id, [str(f.get("sha256")) for f in run.get("files") or []])
             found = (run, local)
             if ctx is not None:
                 ctx.memo[slot] = found
         return found
+
+    def _with_alone(
+        self, project_id: str, run: dict[str, Any], have: list[str], parts: dict[str, bytes]
+    ) -> tuple[dict[str, Any], dict[str, bytes]]:
+        """*run* and *parts* as :func:`place_run` places them, with the bytes of each file too
+        large to ride as a part (B2), unless this PC's copy holds it (*have*) or the server said
+        it is missing. One B2 finds the server does not hold is named missing as the run's
+        answer would name it (``not_found``), and the next read asks again; any other failure
+        fails the read, as the read's own call would."""
+        found = dict(parts)
+        told = run.get("missing") if isinstance(run.get("missing"), dict) else {}
+        lost: dict[str, str] = {}
+        for f in run.get("files") or []:
+            v = version(str(f.get("sha256", "")))
+            if v in found or v in have or f.get("name") in told:
+                continue
+            try:
+                data = self.blobs.alone(project_id, v, f.get("size"), store_id=f.get("store_id"))
+            except EvidenceError as exc:
+                if exc.kind != "not_found":
+                    raise
+                lost[str(f.get("name", ""))] = NOT_FOUND
+                continue
+            if data is not None:
+                found[v] = data
+        return ({**run, "missing": {**told, **lost}} if lost else run), found
 
     def read_run(
         self, project_id: str, board: str, test_id: str, run_id: str, ctx: OpContext | None = None
@@ -591,8 +612,13 @@ class ApiStore(ApiSearch, ApiEntry, LocalStaging):
         data = answer.parts.get(version(sha256))
         if data is None and have == sha256:
             return artifact, None
+        missing = artifact.get("missing") if isinstance(artifact.get("missing"), dict) else {}
+        if data is None and artifact.get("name") not in missing:
+            data = self.blobs.alone(
+                project_id, version(sha256), artifact.get("size"), store_id=artifact.get("store_id")
+            )
         if data is None:
-            why = (artifact.get("missing") or {}).get(artifact.get("name"), "not given")
+            why = missing.get(artifact.get("name"), "not given")
             raise EvidenceError("not_found", f"the file of the {kind} {name} is {why}")
         if hashlib.sha256(data).hexdigest() != sha256:
             raise EvidenceError("corrupt", f"the {kind} {name} came with other bytes than its own")
@@ -780,10 +806,13 @@ class ApiStore(ApiSearch, ApiEntry, LocalStaging):
 
     # -- this PC's copy ------------------------------------------------------------------------
 
+    def _server_cache(self) -> Path:
+        """This server's part of the cache: keyed by its identity, hashed as a server store's
+        is."""
+        return self.cache_dir / hashlib.sha256(self.io.identity.encode("utf-8")).hexdigest()[:16]
+
     def _cache_root(self, project_id: str) -> Path:
-        """Keyed by the server's identity, hashed as a server store's is."""
-        endpoint = hashlib.sha256(self.io.identity.encode("utf-8")).hexdigest()[:16]
-        return self.cache_dir / endpoint / guard_component(project_id[:8])
+        return self._server_cache() / guard_component(project_id[:8])
 
     def local_path(self, key: EvidenceKey, ctx: OpContext | None = None) -> Path:
         """A real local path for a consumer that must ``open()`` it: a run as a whole folder

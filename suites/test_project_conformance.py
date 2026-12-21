@@ -38,7 +38,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import threading
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -48,6 +47,7 @@ from typing import Any
 import never_travels
 import pytest
 import server_target
+from api_call_recording import recording
 
 from procedo.core import (
     project_sync,
@@ -1066,35 +1066,6 @@ def own_project(monkeypatch) -> None:
     monkeypatch.setitem(FILES, "config/config.json", json.dumps({"project_id": pid}).encode())
 
 
-def recording(source: Any, calls: list[tuple[str, str]], protocol: frozenset = PROTOCOL) -> Any:
-    """*source* noting, for each call, the action of *protocol* it is made for (the outermost)."""
-    acting = threading.local()
-
-    def noting(action: str, method: Callable[..., Any]) -> Callable[..., Any]:
-        def call(*args: Any, **kwargs: Any) -> Any:
-            outer = getattr(acting, "name", None)
-            acting.name = outer or action
-            try:
-                return method(*args, **kwargs)
-            finally:
-                acting.name = outer
-
-        return call
-
-    for action in protocol:
-        setattr(source, action, noting(action, getattr(source, action)))
-    wire = source.session.wire
-    for name in ("call", "upload", "download"):
-        sent = getattr(wire, name)
-
-        def through(op: str, *args: Any, _sent: Any = sent, **kwargs: Any) -> Any:
-            calls.append((getattr(acting, "name", None) or "", op))
-            return _sent(op, *args, **kwargs)
-
-        setattr(wire, name, through)
-    return source
-
-
 def outside_the_map(calls: list[tuple[str, str]], interface: str) -> list[tuple[str, str]]:
     """The calls made for an action that the action map does not name for it (discovery is
     every action's, once)."""
@@ -1121,7 +1092,7 @@ def api_storage(reference, api_calls, tmp_path, monkeypatch) -> Storage:
         def open_one() -> Any:
             session = api_session(reference, role)
             source = ApiProjectSource(session, tmp_path / f"cache-{next(benches)}")
-            return recording(source, api_calls)
+            return recording(source, api_calls, PROTOCOL)
 
         return open_one
 

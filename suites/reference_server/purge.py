@@ -1,4 +1,5 @@
-"""E13: remove for good what was deleted strictly longer ago than the retention period (§6.7).
+"""E13: remove for good what was deleted strictly longer ago than the retention period (contract
+§6.4).
 
 With ``items`` (runs by ``run_id``, artifacts by kind + board + name), those deleted items too,
 now, whatever their age: an item the server no longer holds is skipped (already purged); an
@@ -10,7 +11,7 @@ A purged run's ``run_id`` is kept, so a push of it is refused (``409 deleted``).
 run a pointer still names (only after an imported delete) hands the pointer on, as a delete
 does. The server reclaims the ``api`` blobs nothing in the project references any more; a blob
 in a declared storage it cannot reach goes on that storage's list (S3), by project, for the app
-to delete. The project's files, bundle and releases count as references (§3.2).
+to delete. The project's files, bundle and releases count as references (contract §6.2).
 """
 
 from __future__ import annotations
@@ -56,7 +57,7 @@ def _named(body: dict) -> tuple[list[str], list[tuple]] | None:
 
 
 def _artifact_ref(project: Project, slot: ArtifactSlot) -> dict:
-    """An artifact name as E13's answer lists it: kind, its board's names, name (§6.7)."""
+    """An artifact name as E13's answer lists it: kind, its board's names, name (contract §6.4)."""
     ref = {"kind": slot.kind, "serial": ""}
     board = project.boards.get(slot.board_key)
     if board is not None:
@@ -91,7 +92,7 @@ def purge(call: Call) -> Answer:
 
     runs = [run_id for run_id, run in project.runs.items() if expired(run.deleted)]
     slots = [key for key, slot in project.artifacts.items() if expired(slot.deleted)]
-    if named is not None:  # the named items as well as the retention sweep (§6.7)
+    if named is not None:  # the named items as well as the retention sweep (contract §6.4)
         named_runs = [run_id for run_id in dict.fromkeys(named[0]) if run_id in project.runs]
         named_slots = [key for key in dict.fromkeys(named[1]) if key in project.artifacts]
         live = [r for r in named_runs if project.runs[r].deleted is None]
@@ -126,8 +127,8 @@ def purge(call: Call) -> Answer:
     reclaim(state, project, before)
     counted = generations if state.broken("E13.counts-to-delete") else len(slots)
     answer: dict = {"runs": len(runs), "artifacts": counted, "purged": went}
-    # §6.4 E13, §7.3: every blob of this project nothing references now in its declared
-    # storages, not only those this purge freed.
+    # contract §6.4 E13, contract §7.3: every blob of this project nothing references now in its
+    # declared storages, not only those this purge freed.
     unreferenced = {
         str(store_id): [f"sha256:{sha}" for sha in sorted(listed[project.project_id])]
         for store_id, listed in sorted(state.to_delete.items())
@@ -140,7 +141,7 @@ def purge(call: Call) -> Answer:
             if (kept := [v for v in shas if v[7:] not in listed_before.get(int(sid), set())])
         }
     if unreferenced and not state.broken("7.3.to-delete-in-purge"):
-        answer["to_delete"] = unreferenced  # absent when none: never {} (§6.4 E13)
+        answer["to_delete"] = unreferenced  # absent when none: never {} (contract §6.4 E13)
     elif state.broken("E13.to-delete-absent"):
         answer["to_delete"] = {}
     return Answer(answer)

@@ -1,4 +1,4 @@
-"""Multipart bodies (data_format.md §3.3): ``multipart/form-data`` up, ``multipart/mixed`` down.
+"""Multipart bodies (contract §6.2): ``multipart/form-data`` up, ``multipart/mixed`` down.
 
 Hand-written on purpose: the stdlib ``cgi`` module is gone, and the contract's form is small:
 a first part named ``json``, then one part per content named ``sha256:<hex>`` of its bytes.
@@ -19,7 +19,8 @@ from urllib.parse import quote
 from .errors import ApiError, bad_request
 from .validate import VERSION
 
-# §3.4b: a file of at most 1 MB rides as a part; a larger one travels alone, by the blob calls.
+# contract §6.6: a file of at most 1 MB rides as a part; a larger one travels alone, by the blob
+# calls.
 MAX_PART_BYTES = 1024 * 1024
 
 
@@ -56,7 +57,7 @@ def parse_form_data(
     """Split a ``multipart/form-data`` request into its JSON bytes and its file parts.
 
     Returns the ``json`` part's bytes and ``{sha256 hex: bytes}``. No part carries a
-    ``Content-Encoding`` (§2.12): this server refuses one, though the contract only says a
+    ``Content-Encoding`` (contract §2.12): this server refuses one, though the contract only says a
     server need not read it. Each file part is hashed: a part whose bytes do not match its name
     is ``422 digest_mismatch``.
     """

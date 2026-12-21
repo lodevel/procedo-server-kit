@@ -1,11 +1,11 @@
-"""One JSON API server as the project and library clients reach it: the wire, discovery once, the
-limits it publishes, the login's roles, and the storage new files go to.
+"""One JSON API server as its clients reach it (projects, the library, the evidence): the wire,
+discovery once, the limits it publishes, the login's roles, and the storage new files go to.
 
-The evidence client (:class:`evidence_store_api.ApiStore`) holds the same three on its own: it
-also needs the board identity and the retention period of ``/info``. Both read ``/info`` through
-:func:`evidence_api_http.require_json_api` and the storages through
-:func:`evidence_api_http.active_store`, so a server is accepted, and its storage chosen, by one
-rule. Qt-free; every call may wait on the server: on a worker, never on the GUI thread.
+The evidence client (:class:`evidence_store_api.ApiStore`) holds one too, and reads from it
+what else ``/info`` tells it: the retention period, the optional calls, whether boards are
+registered. A server is accepted through :func:`evidence_api_http.require_json_api` and its
+storage chosen through :func:`evidence_api_http.active_store`, by one rule for all three.
+Qt-free; every call may wait on the server: on a worker, never on the GUI thread.
 """
 
 from __future__ import annotations

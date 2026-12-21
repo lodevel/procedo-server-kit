@@ -45,8 +45,8 @@ The paths that never travel are not typed into the kit: `suites/never_travels.py
 the app's own list (in `vendor/`), one path for each name it holds: the root folders
 (`evidence/`, `results/`, `.trash/`, `bundle/`, `releases/`…), the names refused at any depth
 (`__pycache__`, `.venv`, `.<name>.deleting<n>`, `.<name>.copying<n>`…), the bench's working
-files and the `*.part` and `*.bak` files. 26 paths today, each checked twice (a new project
-holding it, a push writing it): 52 cases. A name the app adds is checked by the next kit with no
+files and the `*.part` and `*.bak` files: one path per name, each checked twice (a new project
+holding it, a push writing it). A name the app adds is checked by the next kit with no
 change to the cases. Each case uses a project id and name of its own.
 
 ## Requirements
@@ -137,7 +137,10 @@ The server's clock must be within a few minutes of the clock of the PC running t
 release whose `released_by`, is none of its users. Make these users active on the test instance
 (their display names are free; the kit's runs and releases name them, in any case):
 `al`, `alice`, `ann`, `bob`, `carol`, `jdoe`, `kit`, `zoé`. The case
-`test_u1_lists_the_active_users_by_display_name_then_name` fails, naming those missing.
+`test_u1_lists_the_active_users_by_display_name_then_name` fails, naming those missing. Many
+cases push runs with no `operator` and releases with no `released_by`: take them on the test
+instance (§6.8 lets you choose; `test_with_u1_a_run_or_a_release_naming_nobody_is_taken_or_refused_as_the_server_chooses`
+checks either choice), else those cases fail `409 unknown_operator`.
 
 **If your server registers its boards itself** (`/info` says `boards_registered: true`, §3.3),
 each board is registered or not, E4 lists exactly the registered ones, and a bench's run (E1),
@@ -187,12 +190,14 @@ Set these environment variables, then run `python -m pytest` from the kit's fold
 |---|---|
 | `PROCEDO_KIT_SERVER` | Your server's base address, as a user would type it in the app: `https://host/prefix/` (the trailing slash is optional). The kit adds `api/v1/`. |
 | `PROCEDO_KIT_BENCH_TOKEN` | The bench login's token. |
-| `PROCEDO_KIT_MANAGER_TOKEN` | The manager login's token. |
+| `PROCEDO_KIT_MANAGER_TOKEN` | The manager login's token: a login holding `manager` and not `bench`. Needed on every run, also against a server offering none of E11–E13: the kit reads `/info` with it and uses it as a login that is not a bench's (a bench call with it must be `403`). Give your test instance such a login. |
 | `PROCEDO_KIT_IMPORTER_TOKEN` | Optional: the importer login's token. Unset, the import's cases are skipped, saying so. **Required for the full kit on a server registering its boards**: the kit registers its boards with it; unset there, every case pushing a bench's run is skipped too. Of no use on a server not listing `import`: no login holds the role there. |
 | `PROCEDO_KIT_MOVER_TOKEN` | Optional: the mover login's token. Unset, the cases needing it are skipped, saying so. |
 | `PROCEDO_KIT_BENCH_ONLY_TOKEN` | Optional: the bench-only login's token. Unset, the two cases needing it are skipped, saying so. |
 | `PROCEDO_KIT_BOARDS_PROJECT` | Only for a server registering its boards: the `project_id` of a project holding at least one board registered on it. Unset there, the case needing it is skipped, saying so. |
 | `PROCEDO_KIT_CA_BUNDLE` | Optional: a PEM file of the CA that signed your server's certificate, when it is not one your system trusts. |
+| `PROCEDO_KIT_REFERENCE_CALLS` | Only with `PROCEDO_KIT_SERVER` unset: the optional calls the reference servers the kit starts offer: `none`, or ids comma-separated (`P3,E2,U1`); unset, every one (`all` is not a value here). To see the kit on a server offering some calls only. |
+| `PROCEDO_KIT_RECORD_CALLS`, `PROCEDO_CONTRACT_FAULT`, `PROCEDO_CONTRACT_FAULT_CALL` | The kit's own maintenance (recording the calls each case makes; breaking the reference server on purpose to prove a case fails). Leave them unset: set, they change what runs. |
 
 ```
 export PROCEDO_KIT_SERVER=https://serve.example.com/testprocedure/
@@ -252,7 +257,7 @@ sync); with it, none is. Without U1 or S2–S4, nothing else changes.
 
 | Variable | What it switches on |
 |---|---|
-| `PROCEDO_KIT_SLOW=1` | The case for `408 request_timeout` (contract §4.3): it sends half a request's body, then stalls, and expects your server to give up with `408`, code `request_timeout`, kind `timeout`, its headers and the envelope, nothing written. It waits up to `PROCEDO_KIT_SLOW_WAIT` seconds (300 by default) for that answer; set it above your server's (and your proxy's) body timeout. A proxy answering `408` itself fails the case: the answer must carry `X-Bench-Store`. |
+| `PROCEDO_KIT_SLOW=1` | The case for `408 request_timeout` (contract §4.3): it sends half a request's body, then stalls, and expects your server to give up with `408`, code `request_timeout`, kind `timeout`, its headers and the envelope, nothing written. It waits up to `PROCEDO_KIT_SLOW_WAIT` seconds (300 by default) for that answer; set it above your server's (and your proxy's) body timeout. A proxy answering `408` itself fails the case: the answer must carry `X-Bench-Store`. The stalled body is a new project's (P11): the case skips on a server not offering P11. The kit reads the `408` answer's body by its `Content-Length`: send it with one, not chunked, not compressed. Alone: `PROCEDO_KIT_SLOW=1 PROCEDO_KIT_SLOW_WAIT=300 python -m pytest -k body_that_stops_arriving`. |
 | `PROCEDO_KIT_LOAD=1` | The load test, `test_server_load.py`: `PROCEDO_KIT_LOAD_BENCHES` benches at once (20 by default), each doing what a real bench does, a few rounds each: push a run with its record and a picture, upload a report, annotate the run, set the board's lot (when your server offers E15), read the run and the report back; on a server registering its boards, only with `PROCEDO_KIT_IMPORTER_TOKEN` set. Setting `PROCEDO_KIT_LOAD_BENCHES` or `PROCEDO_KIT_LOAD_MINUTES` switches it on too. |
 | `PROCEDO_KIT_LOAD_MINUTES` | Makes the load a **soak** run: the benches go on, round after round, for that many minutes. |
 
@@ -353,6 +358,8 @@ on the same PC) it also checks a reference to bytes not there is `409 missing_fi
 ## Check these by hand
 
 The kit cannot provoke or observe these; check them with `curl` against your deployed address.
+Checks 10 to 12 upload 5 MiB and 100 MiB: give the test instance limits above those sizes
+(`max_upload_bytes`, `max_file_bytes`) while you make them.
 
 1. **HTTPS.** Your server answers `https` only; plain `http` is refused or redirected, and never
    accepts a token (contract §3.6, §8.1 rule 5). The app follows no redirect: give your users
@@ -451,6 +458,11 @@ The kit cannot provoke or observe these; check them with `curl` against your dep
 
 ## Backups and upgrades: `kit_data.py fill` and `verify`
 
+`fill` needs a server offering P11, P4, P8, P8b, L2, L3, E2, E11, E12 and E15 (§6.1) and an `api` storage (the first `api` storage S1, `GET /storages`, lists; its `store_id` is kept in the manifest, so a restore keeps the storages' ids); on a server offering U1, the users and the absent names of *If your server offers U1* above (its runs name no `operator`, its release `released_by: "kit"`);
+on a server registering its boards, `import` and `PROCEDO_KIT_IMPORTER_TOKEN` too. A call it
+needs and your server does not offer makes it fail there: run it on a test instance offering
+those calls.
+
 `kit_data.py` writes a known, varied data set to your server and checks later that every item
 and every byte of it is still there and the same. It talks to the server the variables name
 (`PROCEDO_KIT_SERVER`, `PROCEDO_KIT_BENCH_TOKEN`, `PROCEDO_KIT_MANAGER_TOKEN`).
@@ -460,11 +472,23 @@ and every byte of it is still there and the same. It talks to the server the var
   on a board, annotation and board entries, a report in two generations, an export, and a run
   and an export deleted (in the trash). It reads everything back and writes the **manifest**,
   `kit_dataset.json` (or `--manifest <file>`): each read with the answer your server gave, and
-  every blob. Keep that file.
+  every blob. Keep that file. `fill` refuses to write over a manifest that exists (name another
+  with `--manifest`).
 - `verify` makes the same reads and downloads every blob alone (B2): it prints each difference
   (`DIFFERS  <read>: <where>: <was> → <now>`, a blob gone or changed) and exits with status 1,
   or says nothing differs and exits with 0. The change token is left out of the comparison (it
-  is opaque, §3.1); everything else must be the same, server-set times included.
+  is opaque, §3.1); everything else must be the same, server-set times included. Each read is
+  compared as parsed JSON (key order is not compared; the first field that differs is named, one
+  line per read), each blob read back with the `store_id` it had. It is a snapshot check, not a
+  conformance one: run the suites as well.
+- Exit status `2`, with a line starting `kit_data:`, is a setup fault, nothing compared: a
+  variable unset (`set PROCEDO_KIT_SERVER, … first`), a manifest that exists already (`fill`) or
+  cannot be read (`verify`), a server registering its boards without `PROCEDO_KIT_IMPORTER_TOKEN`,
+  no `api` storage, or a call your server refused during `fill`: most say `kit_data: <call>: the
+  server answered <status>: <body>`, the call by its id (`S1`, `E7`…) or its method and path; a
+  run's or E15's refusal says what was expected instead (`kit_data: expected 200, got 409…`). Fix
+  that, then
+  run `fill` again with a new manifest: what the stopped `fill` wrote stays on the server.
 
 **A backup and its restore:**
 

@@ -1701,6 +1701,7 @@ def test_a_body_that_stops_arriving_is_408_request_timeout(served, twin, tmp_pat
     body = json.dumps(project_body(pid, tid)).encode()
     if server_target.external():
         base, running, wait = served, None, server_target.slow_wait()
+        server_target.needs(base, "P11")  # the stalled body is a new project's
     else:
         base, running = start(tmp_path / "stall", LOCAL_TOKENS, body_timeout=1)
         wait = 30.0

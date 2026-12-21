@@ -57,26 +57,29 @@ ACTIONS: dict[str, Action] = {
     "list_runs": api("getBoard", "readBoard"),
     "current_run": api("getBoard", "readBoard"),
     # A run named ``current`` (CURRENT_RUN) is the one its test's pointer names: E5 finds it.
-    "read_run": api("getRun", "readRun", "getBoard"),
+    # A file over 1 MiB is listed without its part and read alone (B2, contract 6.6): every
+    # read of a run places its files on this PC.
+    "read_run": api("getRun", "readRun", "getBoard", "downloadBlob"),
     # A push puts the bytes in the storage new files go to, which S1 names (data_format.md
-    # §3.5): read once per store, so a push may make it before its own call.
-    "write_run": api("listStorages", "pushRun"),
+    # §3.5): read once per store, so a push may make it before its own call. A file over 1 MiB
+    # is sent alone first (B1).
+    "write_run": api("listStorages", "pushRun", "uploadBlob"),
     "stage": local("a test script writes its run into this PC's outbox; nothing is sent yet"),
     "discard_run": local("a staged run that never started: nothing of it left this PC"),
-    "commit_run": api("listStorages", "pushRun"),
+    "commit_run": api("listStorages", "pushRun", "uploadBlob"),
     # A run named for a delete or a comment is read first (E3; ``current`` through E5): it must
     # be that board's and that test id's, deleted or not, before anything is sent.
-    "delete_run": api("deleteRun", "getRun", "readRun", "getBoard"),
+    "delete_run": api("deleteRun", "getRun", "readRun", "getBoard", "downloadBlob"),
     "promote_run": api("setCurrent"),
     "demote_run": api("setCurrent"),
     # E8 leaves out each artifact's record (``info``): a report's scenario is read with E9.
     "list_artifacts": api("listArtifacts", "getArtifact"),
-    "read_artifact": api("getArtifact"),
-    "write_artifact": api("listStorages", "pushArtifact"),
+    "read_artifact": api("getArtifact", "downloadBlob"),
+    "write_artifact": api("listStorages", "pushArtifact", "uploadBlob"),
     "delete_artifact": api("deleteArtifact"),
     # E8 generations=all&include=info lists each generation with its record; E9 generation=n.
     "list_generations": api("listArtifacts"),
-    "read_generation": api("getArtifact"),
+    "read_generation": api("getArtifact", "downloadBlob"),
     # The trash as lists show deleted items: E2 and E8 with deleted=only, each with its
     # deleted_* fields (the reason, the bench, whether the run was current).
     "list_trash": api("searchRuns", "listArtifacts"),
@@ -92,8 +95,10 @@ ACTIONS: dict[str, Action] = {
     "restore_trash": api("restoreRun", "restoreArtifact"),
     # E13 with items purges chosen deleted items now.
     "purge_trash": api("purge"),
-    "read_run_annotation": api("getRun", "readRun", "getBoard"),
-    "add_run_annotation_entries": api("saveAnnotation", "getRun", "readRun", "getBoard"),
+    "read_run_annotation": api("getRun", "readRun", "getBoard", "downloadBlob"),
+    "add_run_annotation_entries": api(
+        "saveAnnotation", "getRun", "readRun", "getBoard", "downloadBlob"
+    ),
     "read_board_entries": api("getBoard", "readBoard"),
     "add_board_entries": api("saveBoardEntries"),
     "local_path": local("this PC's copy of a stored file, for open(); the bytes come from E3/E9"),
